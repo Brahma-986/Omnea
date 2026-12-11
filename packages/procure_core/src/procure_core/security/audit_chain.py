@@ -44,55 +44,71 @@ class AuditHashChainManager:
     @classmethod
     async def _ensure_table(cls, session: AsyncSession) -> None:
         """Ensure the audit_hash_chain table, constraints, and RLS policies exist."""
-        await session.execute(text(cls.CREATE_TABLE_SQL))
-        await session.execute(
-            text(
-                "ALTER TABLE audit_hash_chain "
-                "ADD COLUMN IF NOT EXISTS payload JSONB NOT NULL DEFAULT '{}';"
-            )
-        )
-        await session.execute(
-            text(
-                "DO $$ BEGIN "
-                "IF EXISTS ("
-                "    SELECT 1 FROM information_schema.columns "
-                "    WHERE table_name = 'audit_hash_chain' AND column_name = 'payload_hash'"
-                ") THEN "
-                "    ALTER TABLE audit_hash_chain ALTER COLUMN payload_hash DROP NOT NULL; "
-                "END IF; "
-                "END $$;"
-            )
-        )
-        try:
+        existing = await session.scalar(text("SELECT to_regclass('public.audit_hash_chain')"))
+        if existing is not None:
+            return
+
+        async with session.begin_nested():
+            await session.execute(text(cls.CREATE_TABLE_SQL))
             await session.execute(
                 text(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_audit_hash_chain_tenant_seq "
-                    "ON audit_hash_chain (tenant_id, sequence_number);"
+                    "ALTER TABLE audit_hash_chain "
+                    "ADD COLUMN IF NOT EXISTS payload JSONB NOT NULL DEFAULT '{}';"
                 )
             )
-        except Exception:
-            pass
-
-        try:
-            await session.execute(text("ALTER TABLE audit_hash_chain ENABLE ROW LEVEL SECURITY;"))
-            await session.execute(text("ALTER TABLE audit_hash_chain FORCE ROW LEVEL SECURITY;"))
             await session.execute(
                 text(
                     "DO $$ BEGIN "
-                    "IF NOT EXISTS ("
-                    "    SELECT 1 FROM pg_policies "
-                    "    WHERE tablename = 'audit_hash_chain' "
-                    "      AND policyname = 'audit_hash_chain_tenant_isolation'"
+                    "IF EXISTS ("
+                    "    SELECT 1 FROM information_schema.columns "
+                    "    WHERE table_name = 'audit_hash_chain' AND column_name = 'payload_hash'"
                     ") THEN "
-                    "    CREATE POLICY audit_hash_chain_tenant_isolation ON audit_hash_chain "
-                    "    USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')) "
-                    "    WITH CHECK ("
-                    "        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')"
-                    "    ); "
+                    "    ALTER TABLE audit_hash_chain ALTER COLUMN payload_hash DROP NOT NULL; "
                     "END IF; "
                     "END $$;"
                 )
             )
+
+        try:
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_audit_hash_chain_tenant_seq "
+                        "ON audit_hash_chain (tenant_id, sequence_number);"
+                    )
+                )
+        except Exception:
+            pass
+
+        try:
+            async with session.begin_nested():
+                await session.execute(
+                    text("ALTER TABLE audit_hash_chain ENABLE ROW LEVEL SECURITY;")
+                )
+                await session.execute(
+                    text("ALTER TABLE audit_hash_chain FORCE ROW LEVEL SECURITY;")
+                )
+                await session.execute(
+                    text(
+                        "DO $$ BEGIN "
+                        "IF NOT EXISTS ("
+                        "    SELECT 1 FROM pg_policies "
+                        "    WHERE tablename = 'audit_hash_chain' "
+                        "      AND policyname = 'audit_hash_chain_tenant_isolation'"
+                        ") THEN "
+                        "    CREATE POLICY audit_hash_chain_tenant_isolation ON audit_hash_chain "
+                        "    USING ("
+                        "        CURRENT_USER = 'procure_admin' "
+                        "        OR tenant_id = NULLIF(current_setting('app.tenant_id', true), '')"
+                        "    ) "
+                        "    WITH CHECK ("
+                        "        CURRENT_USER = 'procure_admin' "
+                        "        OR tenant_id = NULLIF(current_setting('app.tenant_id', true), '')"
+                        "    ); "
+                        "END IF; "
+                        "END $$;"
+                    )
+                )
         except Exception:
             pass
 

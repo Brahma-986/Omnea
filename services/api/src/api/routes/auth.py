@@ -10,7 +10,7 @@ from typing import Any
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.permissions import AuthContext, require_permission
@@ -190,6 +190,9 @@ async def signup(
         suffix = uuid.uuid4().hex[:6]
         tenant_id = f"{tenant_id[:57]}_{suffix}"
 
+    # Bind transaction tenant context for Dual-Wall RLS enforcement
+    await session.execute(text("SELECT set_config('app.tenant_id', :t, true)"), {"t": tenant_id})
+
     org = OrganizationModel(id=tenant_id, name=payload.organization_name.strip())
     session.add(org)
 
@@ -293,6 +296,11 @@ async def verify_email(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
 
     user.is_verified = True
+
+    await session.execute(
+        text("SELECT set_config('app.tenant_id', :t, true)"),
+        {"t": user.tenant_id},
+    )
 
     await AuditHashChainManager.append_entry(
         session=session,

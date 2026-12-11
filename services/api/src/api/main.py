@@ -334,6 +334,22 @@ def create_app() -> FastAPI:
             headers={"Retry-After": "3600"},
         )
 
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception) -> Response:
+        logger.exception("Unhandled exception on %s %s: %s", request.method, request.url.path, exc)
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={
+                "detail": "Internal server error",
+                "error": {
+                    "code": "INTERNAL_SERVER_ERROR",
+                    "message": "An unexpected error occurred while processing the request.",
+                    "status_code": status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    "details": None,
+                },
+            },
+        )
+
     # Support both CORS_ORIGINS and CORS_ALLOWED_ORIGINS as well as FRONTEND_URL and VERCEL_URL
     cors_env = (
         os.getenv("CORS_ORIGINS")
