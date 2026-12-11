@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import random
 import time
 from dataclasses import dataclass
@@ -18,7 +19,16 @@ from procure_core.log_config import get_logger, tenant_id_ctx
 
 litellm: Any = None
 try:
-    import litellm
+    if os.getenv("APP_ENV") == "test":
+        # Guard against litellm calling dotenv.load_dotenv() on import and polluting test os.environ
+        _pre_env = os.environ.copy()
+        import litellm
+
+        for _k in list(os.environ.keys()):
+            if _k not in _pre_env:
+                del os.environ[_k]
+    else:
+        import litellm
 
     # Disable litellm default telemetry and verbose logging
     litellm.telemetry = False

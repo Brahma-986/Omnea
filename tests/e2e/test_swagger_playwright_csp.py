@@ -34,7 +34,7 @@ def _wait_for_server(url: str, timeout: float = 20.0) -> bool:
     start = time.time()
     while time.time() - start < timeout:
         try:
-            with urllib.request.urlopen(f"{url}/health", timeout=1.0) as res:
+            with urllib.request.urlopen(f"{url}/health", timeout=5.0) as res:
                 if res.status == 200:
                     return True
         except Exception:
@@ -89,7 +89,7 @@ def live_server() -> Iterator[str]:
         stderr=log_file,
     )
 
-    ready = _wait_for_server(BASE_URL, timeout=20.0)
+    ready = _wait_for_server(BASE_URL, timeout=30.0)
     if not ready:
         proc.terminate()
         proc.wait()

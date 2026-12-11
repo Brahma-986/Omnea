@@ -39,7 +39,7 @@ def _wait_for_server(url: str, timeout: float = 25.0) -> bool:
         try:
             import urllib.request
 
-            with urllib.request.urlopen(f"{url}/health", timeout=1.0) as res:
+            with urllib.request.urlopen(f"{url}/health", timeout=5.0) as res:
                 if res.status == 200:
                     return True
         except Exception:

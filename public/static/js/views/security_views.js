@@ -310,15 +310,17 @@ async function _renderDocumentsTab(container) {
     formData.append('doc_type', doctypeSelect.value);
     formData.append('file', selectedFile);
 
+    const stageTimers = [];
     try {
       // Simulate live visual stepping
-      setTimeout(() => setStage('stage-extraction', 'Sandboxed...', '', '#2563eb'), 400);
-      setTimeout(() => setStage('stage-ocr', 'Mapping offsets...', '', '#2563eb'), 800);
-      setTimeout(() => setStage('stage-chunking', 'Chunking...', '', '#2563eb'), 1200);
-      setTimeout(() => setStage('stage-embeddings', 'Vectorizing...', '', '#2563eb'), 1500);
-      setTimeout(() => setStage('stage-assessment', 'Evaluating domains...', '', '#2563eb'), 1800);
+      stageTimers.push(setTimeout(() => setStage('stage-extraction', 'Sandboxed...', '', '#2563eb'), 400));
+      stageTimers.push(setTimeout(() => setStage('stage-ocr', 'Mapping offsets...', '', '#2563eb'), 800));
+      stageTimers.push(setTimeout(() => setStage('stage-chunking', 'Chunking...', '', '#2563eb'), 1200));
+      stageTimers.push(setTimeout(() => setStage('stage-embeddings', 'Vectorizing...', '', '#2563eb'), 1500));
+      stageTimers.push(setTimeout(() => setStage('stage-assessment', 'Evaluating domains...', '', '#2563eb'), 1800));
 
       const res = await securityApi.uploadDocument(formData);
+      stageTimers.forEach(clearTimeout);
 
       if (res.is_quarantined || res.status === 'quarantined') {
         setStage('stage-safety-scan', 'QUARANTINED', '', '#ef4444');
@@ -348,6 +350,7 @@ async function _renderDocumentsTab(container) {
       toast.error('Upload failed: ' + (err.message || 'unknown error'));
       setStage('stage-safety-scan', 'Error', '', '#ef4444');
     } finally {
+      stageTimers.forEach(clearTimeout);
       uploadBtn.disabled = false;
     }
   });

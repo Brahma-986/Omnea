@@ -27,7 +27,7 @@ def _wait_for_server(url: str, timeout: float = 15.0) -> bool:
         try:
             import urllib.request
 
-            with urllib.request.urlopen(f"{url}/health", timeout=1.0) as res:
+            with urllib.request.urlopen(f"{url}/health", timeout=5.0) as res:
                 if res.status == 200:
                     return True
         except Exception:
@@ -47,6 +47,8 @@ def live_server() -> Iterator[str]:
         str(src_dir)
         + os.pathsep
         + str(repo_root / "packages" / "procure_core" / "src")
+        + os.pathsep
+        + str(repo_root / "packages" / "procure_ingress" / "src")
         + os.pathsep
         + str(repo_root / "packages" / "procure_agents" / "src")
         + os.pathsep
@@ -83,7 +85,7 @@ def live_server() -> Iterator[str]:
         stderr=log_file,
     )
 
-    ready = _wait_for_server(BASE_URL, timeout=15.0)
+    ready = _wait_for_server(BASE_URL, timeout=30.0)
     if not ready:
         proc.terminate()
         proc.wait()

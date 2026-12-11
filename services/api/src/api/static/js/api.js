@@ -361,10 +361,12 @@ export const reviewApi = {
     return api.get(`/api/v1/reviews/tasks/${taskId}`);
   },
   async resolveTask(taskId, action, targetVendorId = null) {
-    return api.post(`/api/v1/reviews/tasks/${taskId}/resolve`, {
+    const res = await api.post(`/api/v1/reviews/tasks/${taskId}/resolve`, {
       action,
       target_vendor_id: targetVendorId
     });
+    queryCache.invalidate('/api/v1/vendors');
+    return res;
   }
 };
 
