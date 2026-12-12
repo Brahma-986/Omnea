@@ -156,9 +156,17 @@ async def intake_chat(
     extractor = IntakeExtractor()
     classifier = IntentClassifier()
 
-    extracted_fields, spend, missing, verified_evidence = await extractor.extract(combined_text)
-    verified_fields = extracted_fields
-    _classification = await classifier.classify(combined_text)
+    try:
+        extracted_fields, spend, missing, verified_evidence = await extractor.extract(combined_text)
+        verified_fields = extracted_fields
+        _classification = await classifier.classify(combined_text)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"AI intake provider unavailable: {exc}",
+        ) from exc
 
     # Department is required for budget routing; if not provided, request clarification
     if not extracted_fields.department and "department" not in missing:

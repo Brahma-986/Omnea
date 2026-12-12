@@ -203,6 +203,11 @@ class Router {
       return;
     }
 
+    if (cleanPath === '/app/developer') {
+      renderDashboard(container, '/admin/developers');
+      return;
+    }
+
     if (cleanPath.startsWith('/app')) {
       const subRoute = cleanPath.replace('/app', '') || '/';
       renderDashboard(container, subRoute);

@@ -93,7 +93,7 @@ class Settings(BaseSettings):
     EMAIL_INBOUND_SECRET: str = Field(default="")
 
     # LLM & Extraction Settings
-    LLM_MODEL: str = Field(default="gemini/gemini-1.5-flash")
+    LLM_MODEL: str = Field(default="gemini/gemini-3.1-flash-lite")
     LLM_API_KEY: str = Field(default="")
     GEMINI_API_KEY: str | None = Field(default=None, description="Alias for LLM_API_KEY")
     LLM_API_BASE: str | None = Field(default=None)
