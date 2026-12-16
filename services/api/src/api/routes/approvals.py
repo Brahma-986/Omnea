@@ -12,14 +12,15 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.permissions import AuthContext, require_permission
+from api.permissions import AuthContext, invalidate_auth_caches, require_permission
 from api.routes.events import broadcast_tenant_event
 from procure_agents.approval.fallback import format_auth_refused_idempotency_key
 from procure_agents.approval.idempotency import check_idempotency_seen
-from procure_core.db import get_async_session
+from procure_core.db import get_async_session, get_async_session_factory
 from procure_core.log_config import get_logger
 from procure_core.models.audit import AuditLogModel
 from procure_core.models.request import RequestModel
+from procure_core.notifications.service import notify_assigned_approvers
 
 logger = get_logger(__name__)
 
@@ -42,6 +43,10 @@ class DelegationRequest(BaseModel):
     delegate_id: str | None = None
     delegate_valid_from: datetime | None = None
     delegate_valid_until: datetime | None = None
+
+
+class AssignApprovalStepRequest(BaseModel):
+    assignee: str = Field(min_length=1, max_length=255)
 
 
 # =============================================================================
@@ -181,6 +186,8 @@ async def get_pending_approvals(
                 "t2_escalated_at": t2.isoformat() if t2 else None,
                 "t3_expired_at": t3.isoformat() if t3 else None,
                 "agent_verdict": agent_v,
+                "cited_evidence": agent_v.get("cited_evidence", []),
+                "citation_verified": bool(agent_v.get("citation_verified", False)),
             }
         )
 
@@ -375,8 +382,24 @@ async def decide_approval_step(
         },
     )
 
-    # Handle budget reservation
-    if payload.action == "approve":
+    # Check sibling step statuses and transition overall request status first
+    all_steps_rows = (
+        await session.execute(
+            text("SELECT status FROM approval_steps WHERE tenant_id = :t AND request_id = :req_id"),
+            {"t": current_user.tenant_id, "req_id": request_obj.id},
+        )
+    ).fetchall()
+
+    all_statuses = [r[0] for r in all_steps_rows]
+    if any(s == "rejected" for s in all_statuses):
+        request_obj.status = "rejected"
+    elif all_statuses and all(s == "approved" for s in all_statuses):
+        request_obj.status = "approved"
+    elif payload.action == "request_info":
+        request_obj.status = "in_review"
+
+    # Handle budget reservation only on terminal request approval/rejection
+    if payload.action == "approve" and request_obj.status == "approved":
         bgt_res = (
             await session.execute(
                 text(
@@ -395,7 +418,8 @@ async def decide_approval_step(
                 text(
                     "UPDATE department_budgets "
                     "SET committed = committed + :amt "
-                    "WHERE tenant_id = :t AND department = :dept AND currency = :curr AND period = :period"
+                    "WHERE tenant_id = :t AND LOWER(department) = LOWER(:dept) "
+                    "AND UPPER(currency) = UPPER(:curr) AND period = :period"
                 ),
                 {
                     "t": current_user.tenant_id,
@@ -416,24 +440,7 @@ async def decide_approval_step(
             {"t": current_user.tenant_id, "req_id": request_obj.id},
         )
 
-    # Check sibling step statuses and transition overall request status
-    all_steps_rows = (
-        await session.execute(
-            text("SELECT status FROM approval_steps WHERE tenant_id = :t AND request_id = :req_id"),
-            {"t": current_user.tenant_id, "req_id": request_obj.id},
-        )
-    ).fetchall()
-
-    all_statuses = [r[0] for r in all_steps_rows]
-    if any(s == "rejected" for s in all_statuses):
-        request_obj.status = "rejected"
-    elif all(s == "approved" for s in all_statuses):
-        request_obj.status = "approved"
-    elif payload.action == "request_info":
-        request_obj.status = "in_review"
-
     await session.commit()
-
     # Outbound webhook dispatch
     try:
         from procure_core.developer.webhooks import WebhookDispatcher
@@ -623,6 +630,7 @@ async def set_delegation(
         )
 
     await session.commit()
+    invalidate_auth_caches(tenant_id=current_user.tenant_id)
 
     return {
         "status": "updated",
@@ -631,4 +639,120 @@ async def set_delegation(
         "delegate_id": del_id,
         "delegate_valid_from": val_from.isoformat() if val_from else None,
         "delegate_valid_until": val_until.isoformat() if val_until else None,
+    }
+
+
+@router.post("/{step_id}/assign")
+async def assign_approval_step(
+    step_id: str,
+    payload: AssignApprovalStepRequest,
+    current_user: AuthContext = Depends(require_permission("approvals:decide")),
+    session: AsyncSession = Depends(get_async_session),
+) -> dict[str, Any]:
+    """Assign an open approval step to a target approver and dispatch push notifications."""
+    try:
+        step_uuid = uuid.UUID(step_id)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Approval step not found"
+        ) from None
+
+    assignee = payload.assignee.strip()
+    step_res = await session.execute(
+        text(
+            "SELECT id, tenant_id, request_id, step_name, status "
+            "FROM approval_steps "
+            "WHERE id = :id AND tenant_id = :t "
+            "FOR UPDATE"
+        ),
+        {"id": step_uuid, "t": current_user.tenant_id},
+    )
+    step_row = step_res.mappings().first()
+    if not step_row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval step not found")
+
+    request_obj = await session.get(RequestModel, step_row["request_id"])
+    if not request_obj or request_obj.tenant_id != current_user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Parent request not found"
+        )
+
+    requester_ids = {str(request_obj.requester_id or "").lower()}
+    if assignee.lower() in requester_ids:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Self-approval assignment is forbidden: requester cannot be assigned their own approval.",
+        )
+
+    assignee_user_res = await session.execute(
+        text(
+            "SELECT id, email FROM users "
+            "WHERE tenant_id = :t AND (CAST(id AS text) = :a OR lower(email) = lower(:a))"
+        ),
+        {"t": current_user.tenant_id, "a": assignee},
+    )
+    for u_row in assignee_user_res.mappings():
+        if str(u_row["id"]).lower() in requester_ids or (
+            u_row.get("email") and str(u_row["email"]).lower() in requester_ids
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Self-approval assignment is forbidden: requester cannot be assigned their own approval.",
+            )
+
+    await session.execute(
+        text("UPDATE approval_steps SET assignee = :assignee WHERE id = :id"),
+        {"assignee": assignee, "id": step_uuid},
+    )
+    session.add(
+        AuditLogModel(
+            tenant_id=current_user.tenant_id,
+            event_type="approval.assigned",
+            actor=current_user.email or current_user.user_id,
+            entity_type="approval_step",
+            entity_id=str(step_uuid),
+            delta={"request_id": str(request_obj.id), "assignee": assignee},
+        )
+    )
+    await session.commit()
+
+    req_payload = dict(request_obj.payload or {})
+    vendor_name = str(req_payload.get("vendor_name") or "Procurement Request")
+    estimated_spend = str(req_payload.get("estimated_spend") or "0")
+    currency = str(req_payload.get("currency") or "USD")
+    push_outcomes: list[dict[str, Any]] = []
+    try:
+        dispatch_results = await notify_assigned_approvers(
+            session_factory=get_async_session_factory(),
+            session=session,
+            tenant_id=current_user.tenant_id,
+            request_id=str(request_obj.id),
+            vendor_name=vendor_name,
+            estimated_spend=estimated_spend,
+            currency=currency,
+            requester_id=str(request_obj.requester_id),
+            assignees=[assignee],
+            step_names=[str(step_row["step_name"])],
+        )
+        for dr in dispatch_results:
+            for pr in dr.push_results:
+                push_outcomes.append(
+                    {
+                        "device_id": pr.device_id,
+                        "status_code": pr.status_code,
+                        "message_name": pr.message_name,
+                        "removed": pr.removed,
+                        "attempts": pr.attempts,
+                        "error_code": pr.error_code,
+                    }
+                )
+    except Exception as notify_err:
+        logger.warning("Approval assignment notification degraded: %s", type(notify_err).__name__)
+
+    return {
+        "status": "assigned",
+        "step_id": str(step_uuid),
+        "request_id": str(request_obj.id),
+        "assignee": assignee,
+        "push_deliveries": push_outcomes,
     }

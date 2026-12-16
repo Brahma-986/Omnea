@@ -4,10 +4,29 @@
  * Strict client-side validation, zero inline scripts, and CSRF protection.
  */
 
-import { authApi } from '../api.js';
+import { authApi, renderConnectionErrorCard } from '../api.js';
 import { state, escapeHtml } from '../state.js';
 import { router } from '../router.js';
 import { toast } from '../components/toast.js';
+
+function _validatePasswordPolicy(password) {
+  if (!password || password.length < 10) {
+    return 'Password must be at least 10 characters long';
+  }
+  if (!/[A-Z]/.test(password)) {
+    return 'Password must contain at least one uppercase letter';
+  }
+  if (!/[a-z]/.test(password)) {
+    return 'Password must contain at least one lowercase letter';
+  }
+  if (!/\d/.test(password)) {
+    return 'Password must contain at least one number';
+  }
+  if (!/[!@#$%^&*()_+\-=\[\]{}|;:,.<>?/~`'"\\/]/.test(password)) {
+    return 'Password must contain at least one special character';
+  }
+  return null;
+}
 
 export function renderSignup(container) {
   container.innerHTML = `
@@ -40,8 +59,8 @@ export function renderSignup(container) {
 
           <div class="form-group">
             <label class="form-label form-label-required" for="password">Password</label>
-            <input type="password" id="password" class="form-input" placeholder="••••••••••••" required minlength="8">
-            <div class="form-help">Must be at least 8 characters with letters, numbers, and symbols.</div>
+            <input type="password" id="password" class="form-input" placeholder="••••••••••••" required minlength="10">
+            <div class="form-help">Must be at least 10 characters with uppercase, lowercase, number, and special character.</div>
             <div class="form-error" id="password-error" style="display: none;"></div>
           </div>
 
@@ -92,8 +111,9 @@ export function renderSignup(container) {
       _hideFieldError(container, '#email-error');
     }
 
-    if (!password || password.length < 8) {
-      _showFieldError(container, '#password-error', 'Password must be at least 8 characters');
+    const pwdErr = _validatePasswordPolicy(password);
+    if (pwdErr) {
+      _showFieldError(container, '#password-error', pwdErr);
       hasError = true;
     } else {
       _hideFieldError(container, '#password-error');
@@ -134,6 +154,7 @@ export function renderLogin(container) {
         </div>
 
         <form id="login-form" novalidate>
+          <div id="login-connection-error" style="display: none; margin-bottom: var(--space-3);"></div>
           <div class="form-group">
             <label class="form-label form-label-required" for="login-email">Email</label>
             <input type="email" id="login-email" class="form-input" placeholder="user@domain.com" required>
@@ -162,7 +183,9 @@ export function renderLogin(container) {
         <div class="auth-footer">
           Don't have a tenant yet? <a href="#/signup">Start Organization Setup</a>
           <br><br>
-          <a href="/docs" target="_blank">Platform Documentation</a>
+          <a href="/privacy" target="_blank">Privacy Policy</a> &middot;
+          <a href="/account-deletion" target="_blank">Account Deletion</a> &middot;
+          <a href="/docs" target="_blank">Documentation</a>
         </div>
       </div>
     </div>
@@ -195,6 +218,11 @@ export function renderLogin(container) {
 
     if (hasError) return;
 
+    const errBox = container.querySelector('#login-connection-error');
+    if (errBox) {
+      errBox.style.display = 'none';
+      errBox.innerHTML = '';
+    }
     submitBtn.classList.add('btn-loading');
 
     try {
@@ -211,7 +239,7 @@ export function renderLogin(container) {
       const userObj = {
         userId: res.user_id || email,
         email: email,
-        fullName: res.user_id || email
+        fullName: res.full_name || email
       };
       const roles = res.roles && res.roles.length > 0 ? res.roles : ['requester'];
 
@@ -240,7 +268,12 @@ export function renderLogin(container) {
       toast.success('Signed in successfully!');
       router.navigate('/app');
     } catch (err) {
-      toast.error(err.message || 'Invalid credentials or tenant mismatch');
+      if (err && err.errorType && errBox) {
+        errBox.style.display = 'block';
+        renderConnectionErrorCard(errBox, err, () => form.requestSubmit());
+      } else {
+        toast.error(err.message || 'Invalid credentials or tenant mismatch');
+      }
     } finally {
       submitBtn.classList.remove('btn-loading');
     }
@@ -357,8 +390,9 @@ export function renderResetPassword(container, params = {}) {
       _showFieldError(container, '#reset-token-error', 'Reset token is required');
       return;
     }
-    if (!newPassword || newPassword.length < 8) {
-      _showFieldError(container, '#reset-password-error', 'Password must be at least 8 characters');
+    const resetPwdErr = _validatePasswordPolicy(newPassword);
+    if (resetPwdErr) {
+      _showFieldError(container, '#reset-password-error', resetPwdErr);
       return;
     }
 
@@ -405,8 +439,8 @@ export function renderAcceptInvite(container, params = {}) {
 
           <div class="form-group">
             <label class="form-label form-label-required" for="invite-password">Set Password</label>
-            <input type="password" id="invite-password" class="form-input" placeholder="••••••••••••" required minlength="8">
-            <div class="form-help">Must be at least 8 characters with letters, numbers, and symbols.</div>
+            <input type="password" id="invite-password" class="form-input" placeholder="••••••••••••" required minlength="10">
+            <div class="form-help">Must be at least 10 characters with uppercase, lowercase, number, and special character.</div>
             <div class="form-error" id="invite-password-error" style="display: none;"></div>
           </div>
 
@@ -441,8 +475,9 @@ export function renderAcceptInvite(container, params = {}) {
       _showFieldError(container, '#invite-name-error', 'Full name is required');
       return;
     }
-    if (!password || password.length < 8) {
-      _showFieldError(container, '#invite-password-error', 'Password must be at least 8 characters');
+    const invitePwdErr = _validatePasswordPolicy(password);
+    if (invitePwdErr) {
+      _showFieldError(container, '#invite-password-error', invitePwdErr);
       return;
     }
 

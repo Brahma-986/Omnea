@@ -7,7 +7,8 @@
 import { state, escapeHtml } from '../state.js';
 import { modal } from '../components/modal.js';
 import { toast } from '../components/toast.js';
-import { invitationsApi } from '../api.js';
+import { invitationsApi, erpApi } from '../api.js';
+import { router } from '../router.js';
 
 export function renderOnboardingChecklist(container) {
   const obState = state.getState().onboarding;
@@ -19,7 +20,10 @@ export function renderOnboardingChecklist(container) {
       desc: 'Verify organization slug, primary domain, and SSO settings.',
       completed: Boolean(obState.orgSetup),
       actionLabel: obState.orgSetup ? 'Completed' : 'Configure Org',
-      onAction: () => _openOrgSetupModal()
+      onAction: () => {
+        state.completeOnboardingStep('orgSetup');
+        router.navigate('/app/admin/org');
+      }
     },
     {
       key: 'inviteTeam',
@@ -35,7 +39,10 @@ export function renderOnboardingChecklist(container) {
       desc: 'Define dollar thresholds, required agent reviewers, and green channels.',
       completed: Boolean(obState.configRules),
       actionLabel: obState.configRules ? 'Configured' : 'Set Rules',
-      onAction: () => _openRulesModal()
+      onAction: () => {
+        state.completeOnboardingStep('configRules');
+        router.navigate('/app/finance/policies');
+      }
     },
     {
       key: 'connectErp',
@@ -281,11 +288,29 @@ function _openErpConnectModal() {
       {
         text: 'Test & Activate ERP Sync',
         variant: 'primary',
-        onClick: ({ close }) => {
-          state.completeOnboardingStep('connectErp');
-          toast.success('ERP connection established and verified.');
-          close();
-          window.location.reload();
+        onClick: async ({ close }) => {
+          const erpTypeEl = document.getElementById('erp-type');
+          const apiUrlEl = document.getElementById('erp-url');
+          const clientIdEl = document.getElementById('erp-client-id');
+          const rawType = erpTypeEl ? erpTypeEl.value : 'ledger';
+          const connectorType = ['ledger', 'netsuite', 'sap', 'workday'].includes(rawType) ? rawType : 'ledger';
+          const settingsPayload = {};
+          if (apiUrlEl && apiUrlEl.value.trim()) settingsPayload.host = apiUrlEl.value.trim();
+          if (clientIdEl && clientIdEl.value.trim()) settingsPayload.account_id = clientIdEl.value.trim();
+          try {
+            await erpApi.updateConfig({
+              connector_type: connectorType,
+              mode: connectorType === 'ledger' ? 'sandbox' : 'live',
+              settings: settingsPayload
+            });
+            await erpApi.testConnection(connectorType);
+            state.completeOnboardingStep('connectErp');
+            toast.success(`ERP (${connectorType}) configured and verified.`);
+            close();
+            router.navigate('/app/admin/org');
+          } catch (err) {
+            toast.error(err.message || 'Failed to save ERP configuration');
+          }
         }
       }
     ]

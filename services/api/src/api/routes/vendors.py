@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from decimal import Decimal
 from typing import Any
@@ -150,6 +151,85 @@ class ResearchVendorRequest(BaseModel):
 # =============================================================================
 # Endpoints
 # =============================================================================
+
+
+class CreateVendorRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=255)
+    region: str | None = Field(default=None, max_length=64)
+    legal_name: str | None = Field(default=None, max_length=255)
+
+
+@router.post(
+    "",
+    response_model=VendorListItem,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create enterprise vendor",
+)
+async def create_vendor(
+    payload: CreateVendorRequest,
+    auth: AuthContext = Depends(require_permission("vendors:manage")),
+    db: AsyncSession = Depends(get_async_session),
+) -> VendorListItem:
+    """Create a canonical enterprise vendor record if not already present."""
+    clean_name = payload.name.strip()
+    ckey = (
+        re.sub(r"[^a-z0-9]+", "_", clean_name.lower()).strip("_")
+        or f"vendor_{uuid.uuid4().hex[:8]}"
+    )
+
+    existing = (
+        await db.execute(
+            select(VendorModel).where(
+                and_(
+                    VendorModel.tenant_id == auth.tenant_id,
+                    VendorModel.canonical_key == ckey,
+                )
+            )
+        )
+    ).scalar_one_or_none()
+    if existing:
+        return VendorListItem(
+            id=existing.id,
+            canonical_key=existing.canonical_key,
+            name=existing.name,
+            region=existing.region,
+            status=existing.status,
+            parent_vendor_id=existing.parent_vendor_id,
+        )
+
+    vendor = VendorModel(
+        id=uuid.uuid4(),
+        tenant_id=auth.tenant_id,
+        canonical_key=ckey,
+        name=clean_name,
+        normalized_base=clean_name.lower(),
+        region=(payload.region or "").strip() or None,
+        legal_name=(payload.legal_name or "").strip() or None,
+        status="active",
+    )
+    db.add(vendor)
+    db.add(
+        AuditLogModel(
+            tenant_id=auth.tenant_id,
+            event_type="vendor.created",
+            actor=auth.email or auth.user_id,
+            entity_type="vendor",
+            entity_id=str(vendor.id),
+            delta={"name": clean_name, "canonical_key": ckey},
+        )
+    )
+    await db.commit()
+    await db.refresh(vendor)
+    return VendorListItem(
+        id=vendor.id,
+        canonical_key=vendor.canonical_key,
+        name=vendor.name,
+        region=vendor.region,
+        status=vendor.status,
+        parent_vendor_id=vendor.parent_vendor_id,
+    )
 
 
 @router.get("", response_model=list[VendorListItem], summary="List enterprise vendors")

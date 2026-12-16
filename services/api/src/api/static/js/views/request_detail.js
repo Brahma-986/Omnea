@@ -12,7 +12,7 @@
  */
 
 import { state, escapeHtml } from '../state.js';
-import { requestsApi } from '../api.js';
+import { requestsApi, loadOfflineDisplayCache, renderConnectionErrorCard } from '../api.js';
 import { toast } from '../components/toast.js';
 
 let activeSseUnsubscribe = null;
@@ -86,34 +86,42 @@ export async function renderRequestDetail(container, routeId = null) {
   async function loadRequestDetail() {
     try {
       let requestData = null;
-      try {
-        requestData = await requestsApi.getRequest(id);
-      } catch (primaryErr) {
-        // Fallback: check dashboard requests
+      const networkOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+      if (networkOffline) {
+        const cached = loadOfflineDisplayCache(`req_${id}`);
+        if (cached) {
+          requestData = { ...cached, isOffline: true, cached: true };
+        }
+      }
+      if (!requestData) {
         try {
-          const { api } = await import('../api.js');
-          const dashList = await api.get('/api/v1/dashboard/requests');
-          const found = (dashList.items || dashList || []).find(r => String(r.id) === String(id));
-          if (found) {
-            requestData = found;
+          requestData = await requestsApi.getRequest(id);
+        } catch (primaryErr) {
+          const cached = loadOfflineDisplayCache(`req_${id}`);
+          if (cached) {
+            requestData = { ...cached, isOffline: true, cached: true };
           } else {
-            throw primaryErr;
+            // Fallback: check dashboard requests
+            try {
+              const { api } = await import('../api.js');
+              const dashList = await api.get('/api/v1/dashboard/requests');
+              const found = (dashList.items || dashList || []).find(r => String(r.id) === String(id));
+              if (found) {
+                requestData = found;
+              } else {
+                throw primaryErr;
+              }
+            } catch {
+              throw primaryErr;
+            }
           }
-        } catch {
-          throw primaryErr;
         }
       }
 
       _renderDetailContent(contentArea, requestData, statusBadge, subtitle, id);
     } catch (err) {
       console.error('Failed to load request detail:', err);
-      contentArea.innerHTML = `
-        <div class="empty-state">
-          <h2 class="empty-state-title">Unable to Load Request</h2>
-          <p class="empty-state-desc">${escapeHtml(err.message || 'Request does not exist or access is restricted.')}</p>
-          <a href="#/app/requests" class="btn btn-secondary">Return to Requests</a>
-        </div>
-      `;
+      renderConnectionErrorCard(contentArea, err, () => loadRequestDetail());
     }
   }
 
@@ -127,6 +135,7 @@ export async function renderRequestDetail(container, routeId = null) {
   // Hook up to live SSE updates
   activeSseUnsubscribe = state.subscribeToTenantStream((event) => {
     if (
+      event.event === 'connectivity_restored' ||
       event.event === 'request.updated' ||
       event.event === 'approval.decided' ||
       event.event === 'comment.created' ||
@@ -161,36 +170,39 @@ function _renderDetailContent(container, req, statusBadge, subtitle, id) {
 
   // Policy version and content hash (from backend or payload)
   const policyVersion = req.policy_version || payload.policy_version || 'v1.0';
-  const policyHash = req.policy_content_hash || payload.policy_content_hash || req.snapshot_hash || 'sha256:8f4c2810a4e76d91bb350c38481ffbc4465d64e9';
+  const policyHash = req.policy_content_hash || payload.policy_content_hash || req.snapshot_hash || 'default_policy_hash';
 
-  // Budget Check Data (from backend model or defaults)
-  const budgetAllocated = req.budget_allocated || 1500000;
-  const budgetCommitted = req.budget_committed || Number(amountRaw) || 48000;
-  const budgetRemaining = Math.max(0, budgetAllocated - budgetCommitted);
-  const budgetPct = Math.min(100, Math.round((budgetCommitted / budgetAllocated) * 100));
+  // Budget Check Data (strictly from backend department_budgets lookup; null if unconfigured)
+  const hasBudgetRecord = req.budget_allocated !== null && req.budget_allocated !== undefined;
+  const budgetAllocated = hasBudgetRecord ? Number(req.budget_allocated) : 0;
+  const budgetCommitted = hasBudgetRecord ? Number(req.budget_committed || 0) : 0;
+  const budgetRemaining = hasBudgetRecord ? Math.max(0, budgetAllocated - budgetCommitted) : 0;
+  const budgetPct = hasBudgetRecord && budgetAllocated > 0
+    ? Math.min(100, Math.round((budgetCommitted / budgetAllocated) * 100))
+    : 0;
 
-  // Timeline steps
+  // Timeline steps derived from backend approval_steps
+  const rawSteps = req.approval_steps || [];
+  const stepStatus = (name) => {
+    const match = rawSteps.find(s => String(s.step_name || '').toLowerCase() === name);
+    if (!match) return status === 'draft' ? 'pending' : 'completed';
+    if (match.status === 'approved') return 'completed';
+    if (match.status === 'rejected') return 'rejected';
+    return 'in_progress';
+  };
   const steps = [
-    { key: 'entity_resolution', name: 'Entity Resolution', status: req.entity_resolution_status || 'completed', desc: 'Resolved to authoritative vendor entity in Knowledge Graph.' },
-    { key: 'finance_review', name: 'Finance Review', status: req.finance_status || (status === 'draft' ? 'pending' : 'completed'), desc: 'Validated department spend cap and annual allocation.' },
-    { key: 'security_review', name: 'Security Review', status: req.security_status || (status === 'draft' ? 'pending' : 'completed'), desc: 'Audited SOC2 Type II compliance and CVE vulnerabilities.' },
-    { key: 'legal_review', name: 'Legal Review', status: req.legal_status || (status === 'draft' ? 'pending' : 'completed'), desc: 'Analyzed master services agreement, liability caps, and GDPR.' },
-    { key: 'approver_decision', name: 'Approver Decision', status: status === 'approved' ? 'completed' : status === 'rejected' ? 'rejected' : 'pending', desc: status === 'approved' ? 'Signed off by assigned approver.' : 'Pending review in Approver Inbox.' }
+    { key: 'entity_resolution', name: 'Entity Resolution', status: req.entity_resolution_status || 'completed', desc: 'Resolved vendor metadata for multi-agent context assembly.' },
+    { key: 'finance_review', name: 'Finance Review', status: req.finance_status || stepStatus('finance'), desc: 'Evaluated department budget headroom and spend cap thresholds.' },
+    { key: 'security_review', name: 'Security Review', status: req.security_status || stepStatus('security'), desc: 'Evaluated vendor SOC2 / TPRM security review records.' },
+    { key: 'legal_review', name: 'Legal Review', status: req.legal_status || stepStatus('legal'), desc: 'Checked active MSA / DPA contract records and terms.' },
+    { key: 'approver_decision', name: 'Approver Decision', status: status === 'approved' ? 'completed' : status === 'rejected' ? 'rejected' : 'pending', desc: status === 'approved' ? 'Signed off by assigned approver.' : status === 'rejected' ? 'Rejected by approver.' : 'Pending review in Approver Inbox.' }
   ];
 
   // Reviewer Cards Data (strictly reading verified quotes from server)
   const reviewers = _normalizeReviewers(req);
 
   // Comments
-  const comments = req.comments || [
-    {
-      id: 'c-1',
-      user_name: req.requester_id || 'Requester',
-      role: 'Requester',
-      message: payload.justification || 'Submitted for urgent APM infrastructure capacity.',
-      created_at: req.created_at || new Date().toISOString()
-    }
-  ];
+  const comments = Array.isArray(req.comments) ? req.comments : [];
 
   container.innerHTML = `
     <!-- Top Metadata Bar: Policy Version & Content Hash -->
@@ -247,50 +259,59 @@ function _renderDetailContent(container, req, statusBadge, subtitle, id) {
     </div>
 
     <!-- Two-Column Layout: Reviewers & Budget -->
-    <div style="display: grid; grid-template-columns: 2fr 1fr; gap: var(--space-6); margin-bottom: var(--space-6);">
+    <div class="request-detail-grid">
       <!-- Left Column: Reviewer Cards with Evidence Quotes -->
       <div style="display: flex; flex-direction: column; gap: var(--space-4);">
         <h2 style="font-size: var(--text-base); font-weight: var(--font-bold); margin: 0;">
           Autonomous Reviewer Findings
         </h2>
 
-        ${reviewers.map(r => _renderReviewerCardHtml(r)).join('')}
+        ${reviewers.length > 0
+          ? reviewers.map(r => _renderReviewerCardHtml(r)).join('')
+          : `<div class="table-card" style="padding: var(--space-5); color: var(--text-muted); font-size: var(--text-sm);">No automated reviewer steps recorded for this request yet.</div>`
+        }
       </div>
 
       <!-- Right Column: Budget Check Widget -->
       <div>
-        <div class="table-card budget-widget" style="padding: var(--space-6); position: sticky; top: var(--space-4);">
+        <div class="table-card budget-widget" style="padding: var(--space-6);">
           <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: var(--space-4);">
             <h3 style="font-size: var(--text-sm); font-weight: var(--font-bold); text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); margin: 0;">
               Budget Check
             </h3>
-            <span class="badge ${budgetRemaining > 0 ? 'badge-compliant' : 'badge-danger'}">
-              ${budgetRemaining > 0 ? 'Budget Available' : 'Over Budget'}
+            <span class="badge ${!hasBudgetRecord ? 'badge-warning' : (budgetRemaining > 0 ? 'badge-compliant' : 'badge-danger')}">
+              ${!hasBudgetRecord ? 'No Budget Found' : (budgetRemaining > 0 ? 'Budget Available' : 'Over Budget')}
             </span>
           </div>
 
-          <div style="display: flex; flex-direction: column; gap: var(--space-3); margin-bottom: var(--space-4);">
-            <div style="display: flex; justify-content: space-between; font-size: var(--text-sm);">
-              <span style="color: var(--text-secondary);">Department Budget:</span>
-              <span style="font-weight: var(--font-semibold); font-family: var(--font-mono);">$${budgetAllocated.toLocaleString()}</span>
+          ${hasBudgetRecord ? `
+            <div style="display: flex; flex-direction: column; gap: var(--space-3); margin-bottom: var(--space-4);">
+              <div style="display: flex; justify-content: space-between; font-size: var(--text-sm);">
+                <span style="color: var(--text-secondary);">Department Budget (${escapeHtml(req.budget_department || department)}):</span>
+                <span style="font-weight: var(--font-semibold); font-family: var(--font-mono);">$${budgetAllocated.toLocaleString()}</span>
+              </div>
+              <div style="display: flex; justify-content: space-between; font-size: var(--text-sm);">
+                <span style="color: var(--text-secondary);">Committed / Reserved:</span>
+                <span style="font-weight: var(--font-semibold); font-family: var(--font-mono); color: var(--warning);">$${budgetCommitted.toLocaleString()}</span>
+              </div>
+              <div style="display: flex; justify-content: space-between; font-size: var(--text-sm); padding-top: var(--space-2); border-top: 1px solid var(--border-subtle);">
+                <span style="font-weight: var(--font-semibold); color: var(--text-primary);">Remaining Balance:</span>
+                <span style="font-weight: var(--font-bold); font-family: var(--font-mono); color: ${budgetRemaining > 0 ? 'var(--success)' : 'var(--danger)'};">$${budgetRemaining.toLocaleString()}</span>
+              </div>
             </div>
-            <div style="display: flex; justify-content: space-between; font-size: var(--text-sm);">
-              <span style="color: var(--text-secondary);">Committed / Reserved:</span>
-              <span style="font-weight: var(--font-semibold); font-family: var(--font-mono); color: var(--warning);">$${budgetCommitted.toLocaleString()}</span>
-            </div>
-            <div style="display: flex; justify-content: space-between; font-size: var(--text-sm); padding-top: var(--space-2); border-top: 1px solid var(--border-subtle);">
-              <span style="font-weight: var(--font-semibold); color: var(--text-primary);">Remaining Balance:</span>
-              <span style="font-weight: var(--font-bold); font-family: var(--font-mono); color: var(--success);">$${budgetRemaining.toLocaleString()}</span>
-            </div>
-          </div>
 
-          <!-- Progress Bar -->
-          <div class="budget-progress-bar-bg" style="height: 8px; background-color: var(--bg-subtle); border-radius: var(--radius-full); overflow: hidden; margin-bottom: var(--space-2);">
-            <div class="budget-progress-bar-fill" style="width: ${budgetPct}%; height: 100%; background-color: ${budgetPct > 90 ? 'var(--danger)' : budgetPct > 70 ? 'var(--warning)' : 'var(--brand-primary)'}; border-radius: var(--radius-full);"></div>
-          </div>
-          <div style="font-size: var(--text-xs); color: var(--text-muted); text-align: right;">
-            ${budgetPct}% utilized
-          </div>
+            <!-- Progress Bar -->
+            <div class="budget-progress-bar-bg" style="height: 8px; background-color: var(--bg-subtle); border-radius: var(--radius-full); overflow: hidden; margin-bottom: var(--space-2);">
+              <div class="budget-progress-bar-fill" style="width: ${budgetPct}%; height: 100%; background-color: ${budgetPct > 90 ? 'var(--danger)' : budgetPct > 70 ? 'var(--warning)' : 'var(--brand-primary)'}; border-radius: var(--radius-full);"></div>
+            </div>
+            <div style="font-size: var(--text-xs); color: var(--text-muted); text-align: right;">
+              ${budgetPct}% utilized (${escapeHtml(req.budget_period || 'FY2026')} ${escapeHtml(req.budget_currency || currency)})
+            </div>
+          ` : `
+            <div style="font-size: var(--text-sm); color: var(--text-secondary); line-height: 1.5;">
+              No department budget record exists for <strong>${escapeHtml(department)}</strong> (${escapeHtml(currency)}). Configure a budget in Finance Workspace to enable automated headroom checks.
+            </div>
+          `}
         </div>
       </div>
     </div>
@@ -302,18 +323,18 @@ function _renderDetailContent(container, req, statusBadge, subtitle, id) {
       </h2>
 
       <div class="comments-thread-list" id="comments-list" style="display: flex; flex-direction: column; gap: var(--space-3); margin-bottom: var(--space-6);">
-        ${comments.map(c => `
+        ${comments.length > 0 ? comments.map(c => `
           <div class="comment-bubble" style="background-color: var(--bg-subtle); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: var(--space-3) var(--space-4);">
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--space-1);">
               <div style="display: flex; align-items: center; gap: var(--space-2);">
-                <span style="font-weight: var(--font-semibold); font-size: var(--text-sm);">${escapeHtml(c.user_name || 'Team Member')}</span>
+                <span style="font-weight: var(--font-semibold); font-size: var(--text-sm);">${escapeHtml(c.user_name || c.author || 'Team Member')}</span>
                 ${c.role ? `<span class="badge badge-neutral" style="font-size: 10px;">${escapeHtml(c.role)}</span>` : ''}
               </div>
               <span style="font-size: var(--text-xs); color: var(--text-muted);">${c.created_at ? new Date(c.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Recently'}</span>
             </div>
-            <p style="margin: 0; font-size: var(--text-sm); color: var(--text-primary);">${escapeHtml(c.message)}</p>
+            <p style="margin: 0; font-size: var(--text-sm); color: var(--text-primary);">${escapeHtml(c.message || c.text || '')}</p>
           </div>
-        `).join('')}
+        `).join('') : `<p style="margin: 0; font-size: var(--text-sm); color: var(--text-muted);">No comments yet.</p>`}
       </div>
 
       <!-- Add Comment Form -->
@@ -338,9 +359,19 @@ function _renderDetailContent(container, req, statusBadge, subtitle, id) {
   const commentForm = container.querySelector('#add-comment-form');
   const commentInput = container.querySelector('#new-comment-input');
   const postBtn = container.querySelector('#btn-post-comment');
+  const isReadOnlyOffline = Boolean(req?.isOffline || state.getConnectionStatus().offline);
+  if (isReadOnlyOffline && postBtn && commentInput) {
+    postBtn.disabled = true;
+    commentInput.disabled = true;
+    commentInput.placeholder = 'Offline read-only mode: comments disabled until connection returns.';
+  }
 
   commentForm.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (state.getConnectionStatus().offline) {
+      toast.warning('Offline read-only mode: cannot submit comment until connectivity returns.');
+      return;
+    }
     const msg = commentInput.value.trim();
     if (!msg) return;
 
@@ -379,42 +410,8 @@ function _renderDetailContent(container, req, statusBadge, subtitle, id) {
  */
 function _normalizeReviewers(req) {
   const steps = req.approval_steps || [];
-  const agentVerdicts = req.agent_verdicts || {};
-  const payload = req.payload || {};
-
-  // Standard domains
-  const defaultReviewers = [
-    {
-      type: 'Finance Reviewer',
-      key: 'finance',
-      verdict: 'approved',
-      reasons: ['Spend is within allocated engineering software budget cap ($1.5M)', 'Billing period (annual) qualifies for standard discount'],
-      citations: [
-        { fact: 'Annual software spend cap for Engineering is $1,500,000.00', quote: '$48k USD/year', verified: true }
-      ]
-    },
-    {
-      type: 'Security Reviewer',
-      key: 'security',
-      verdict: 'approved',
-      reasons: ['Vendor maintains active SOC2 Type II compliance audit', 'Zero critical CVEs open on infrastructure integrations'],
-      citations: [
-        { fact: 'Datadog SOC2 Type II report valid through Dec 2026', quote: 'SOC2 compliant', verified: true }
-      ]
-    },
-    {
-      type: 'Legal Reviewer',
-      key: 'legal',
-      verdict: 'needs_human',
-      reasons: ['Standard mutual indemnification clause present', 'Governing law clause requires standard Delaware jurisdiction review'],
-      citations: [
-        { fact: 'Liability cap capped at 1x annual contract value', quote: 'standard terms', verified: true }
-      ]
-    }
-  ];
-
-  if (steps.length === 0 && Object.keys(agentVerdicts).length === 0) {
-    return defaultReviewers;
+  if (steps.length === 0) {
+    return [];
   }
 
   // Map from backend approval_steps

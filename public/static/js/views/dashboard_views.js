@@ -10,7 +10,20 @@
  */
 
 import { state, escapeHtml } from '../state.js';
-import { adminApi, reviewApi, invitationsApi, erpApi, slackApi, notificationsApi } from '../api.js';
+import {
+  adminApi,
+  approvalsApi,
+  authApi,
+  developerApi,
+  erpApi,
+  financeApi,
+  invitationsApi,
+  notificationsApi,
+  requestsApi,
+  reviewApi,
+  slackApi,
+  vendorApi
+} from '../api.js';
 import { DataTable } from '../components/table.js';
 import { ChartRenderer } from '../components/charts.js';
 import { modal } from '../components/modal.js';
@@ -84,102 +97,8 @@ function _renderRequesterView(container, subRoute) {
     return;
   }
 
-  // Default Dashboard & My Requests
-  const header = document.createElement('div');
-  header.className = 'page-header';
-  header.innerHTML = `
-    <div>
-      <h1 class="page-title">Requester Workspace</h1>
-      <p class="page-description">Submit new procurement requests, track multi-agent evaluations, and view approved software.</p>
-    </div>
-    <div style="display: flex; gap: var(--space-2);">
-      <a href="#/app/requests" class="btn btn-secondary">My Requests</a>
-      <a href="#/app/requests/new" class="btn btn-primary">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <line x1="12" y1="5" x2="12" y2="19"></line>
-          <line x1="5" y1="12" x2="19" y2="12"></line>
-        </svg>
-        Submit New Request
-      </a>
-    </div>
-  `;
-  container.appendChild(header);
-
-  // Metrics Grid
-  const metrics = document.createElement('div');
-  metrics.className = 'metrics-grid';
-  metrics.innerHTML = `
-    <div class="metric-card">
-      <div class="metric-header"><span class="metric-label">My Requests</span></div>
-      <div class="metric-value">12</div>
-      <div class="metric-trend trend-up">↑ 3 this month</div>
-    </div>
-    <div class="metric-card">
-      <div class="metric-header"><span class="metric-label">Active In-Review</span></div>
-      <div class="metric-value">2</div>
-      <div class="metric-trend trend-neutral">Parallel agents evaluating</div>
-    </div>
-    <div class="metric-card">
-      <div class="metric-header"><span class="metric-label">Approved (Q4)</span></div>
-      <div class="metric-value">10</div>
-      <div class="metric-trend trend-up">100% green-channeled</div>
-    </div>
-    <div class="metric-card">
-      <div class="metric-header"><span class="metric-label">Total Spend</span></div>
-      <div class="metric-value">$48,250</div>
-      <div class="metric-trend trend-neutral">Within department ceiling</div>
-    </div>
-  `;
-  container.appendChild(metrics);
-
-  // Requests Table
-  const tableContainer = document.createElement('div');
-  container.appendChild(tableContainer);
-
-  const mockRequests = [
-    { id: 'REQ-1049', vendor: 'Datadog Enterprise APM', category: 'Software/DevOps', amount: '$14,500', status: 'approved', created_at: '2026-11-15' },
-    { id: 'REQ-1050', vendor: 'Figma Organization Seats', category: 'Design & UX', amount: '$3,800', status: 'pending', created_at: '2026-11-18' },
-    { id: 'REQ-1051', vendor: 'AWS Dedicated Host Reservation', category: 'Cloud Infrastructure', amount: '$24,000', status: 'needs_human', created_at: '2026-11-18' },
-    { id: 'REQ-1052', vendor: 'GitHub Enterprise Copilot', category: 'Software/DevOps', amount: '$5,950', status: 'approved', created_at: '2026-11-10' }
-  ];
-
-  new DataTable({
-    container: tableContainer,
-    title: 'My Procurement Requests',
-    data: mockRequests,
-    columns: [
-      { key: 'id', label: 'Request ID', sortable: true },
-      {
-        key: 'vendor',
-        label: 'Vendor / Item',
-        sortable: true,
-        render: (val) => `<strong>${escapeHtml(val)}</strong>`
-      },
-      { key: 'category', label: 'Category', sortable: true },
-      { key: 'amount', label: 'Est. Spend', sortable: true },
-      {
-        key: 'status',
-        label: 'Status',
-        sortable: true,
-        render: (val) => `<span class="badge badge-${escapeHtml(val)}"><span class="badge-dot"></span>${escapeHtml(val)}</span>`
-      },
-      { key: 'created_at', label: 'Submitted', sortable: true },
-      {
-        key: 'id',
-        label: 'Actions',
-        render: (id, row) => {
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'btn btn-secondary btn-sm';
-          btn.textContent = 'View Details';
-          btn.addEventListener('click', () => {
-            _openRequestDetailModal(row);
-          });
-          return btn;
-        }
-      }
-    ]
-  });
+  // Default Dashboard -> Live My Procurement Requests
+  renderRequestsList(container);
 }
 
 function _renderNewRequestForm(container) {
@@ -270,56 +189,64 @@ function _renderNewRequestForm(container) {
   container.appendChild(card);
 }
 
-function _renderCatalogView(container) {
+async function _renderCatalogView(container) {
   const header = document.createElement('div');
   header.className = 'page-header';
   header.innerHTML = `
     <div>
-      <h1 class="page-title">Pre-Approved Software Catalog</h1>
-      <p class="page-description">Standardized SaaS applications pre-vetted by Legal, Security, and Finance for instant provisioning.</p>
+      <h1 class="page-title">Vendor Catalog</h1>
+      <p class="page-description">Live enterprise vendors registered in this tenant with active contract and security review status.</p>
     </div>
+    <a href="#/app/requests/new" class="btn btn-primary">New Procurement Request</a>
   `;
   container.appendChild(header);
 
   const grid = document.createElement('div');
   grid.className = 'roster-grid';
-
-  const catalogItems = [
-    { name: 'GitHub Enterprise', domain: 'Developer Platform', desc: 'Pre-approved SOC2 Type II, ISO 27001. Tier 1 volume discount active.', badge: 'compliant' },
-    { name: 'Figma Organization', domain: 'Product Design', desc: 'Enterprise DPA executed. Standard seat tier under $4,000 threshold.', badge: 'compliant' },
-    { name: 'Datadog APM', domain: 'Observability & Monitoring', desc: 'Central contract with annual volume rebate. Security verified.', badge: 'compliant' },
-    { name: 'Slack Enterprise Grid', domain: 'Collaboration & Intake', desc: 'Core platform channel. End-to-end encrypted messaging enabled.', badge: 'compliant' }
-  ];
-
-  catalogItems.forEach(item => {
-    const card = document.createElement('div');
-    card.className = 'agent-card';
-    card.innerHTML = `
-      <div class="agent-card-header">
-        <div class="agent-avatar agent-classifier">${item.name.slice(0, 2).toUpperCase()}</div>
-        <div>
-          <div class="agent-name">${escapeHtml(item.name)}</div>
-          <div class="agent-domain">${escapeHtml(item.domain)}</div>
-        </div>
-      </div>
-      <p class="agent-desc">${escapeHtml(item.desc)}</p>
-      <div style="margin-top: var(--space-4); display: flex; align-items: center; justify-content: space-between;">
-        <span class="badge badge-${item.badge}">Pre-Approved</span>
-        <button type="button" class="btn btn-primary btn-sm req-catalog-btn">Request License</button>
-      </div>
-    `;
-
-    card.querySelector('.req-catalog-btn').addEventListener('click', () => {
-      toast.success(`License request for ${item.name} fast-tracked via green channel!`);
-    });
-
-    grid.appendChild(card);
-  });
-
+  grid.innerHTML = `<div class="skeleton" style="height: 140px; border-radius: var(--radius-md);"></div>`;
   container.appendChild(grid);
+
+  try {
+    const vendors = await vendorApi.getVendors();
+    const activeVendors = Array.isArray(vendors) ? vendors.filter(v => v.status !== 'merged') : [];
+    grid.innerHTML = '';
+
+    if (activeVendors.length === 0) {
+      grid.innerHTML = `
+        <div class="empty-state" style="grid-column: 1 / -1;">
+          <h3 class="empty-state-title">No Vendors in Catalog Yet</h3>
+          <p class="empty-state-desc">Vendors are added automatically when procurement requests or security reviews are created.</p>
+          <a href="#/app/requests/new" class="btn btn-primary">Submit Request</a>
+        </div>
+      `;
+      return;
+    }
+
+    activeVendors.forEach(v => {
+      const card = document.createElement('div');
+      card.className = 'agent-card';
+      const secBadge = v.security_status === 'compliant' ? 'badge-compliant' : 'badge-neutral';
+      card.innerHTML = `
+        <div class="agent-card-header">
+          <div class="agent-avatar agent-classifier">${escapeHtml((v.name || 'V').slice(0, 2).toUpperCase())}</div>
+          <div>
+            <div class="agent-name">${escapeHtml(v.name)}</div>
+            <div class="agent-domain">${escapeHtml(v.region || 'Global')} • ${v.active_contracts_count || 0} active contracts</div>
+          </div>
+        </div>
+        <div style="margin-top: var(--space-4); display: flex; align-items: center; justify-content: space-between;">
+          <span class="badge ${secBadge}">Security: ${escapeHtml(v.security_status || 'none')}</span>
+          <a href="#/app/requests/new" class="btn btn-primary btn-sm">Request Spend</a>
+        </div>
+      `;
+      grid.appendChild(card);
+    });
+  } catch (err) {
+    grid.innerHTML = `<div class="empty-state"><p class="empty-state-desc">${escapeHtml(err.message || 'Failed to load vendor catalog')}</p></div>`;
+  }
 }
 
-function _renderRequestStatusLifecycle(container) {
+async function _renderRequestStatusLifecycle(container) {
   const header = document.createElement('div');
   header.className = 'page-header';
   header.innerHTML = `
@@ -327,42 +254,50 @@ function _renderRequestStatusLifecycle(container) {
       <h1 class="page-title">Live Procurement Lifecycle Tracker</h1>
       <p class="page-description">Real-time status of multi-agent evaluations and human approval gates.</p>
     </div>
+    <a href="#/app/requests/new" class="btn btn-primary">New Request</a>
   `;
   container.appendChild(header);
 
-  const card = document.createElement('div');
-  card.className = 'table-card';
-  card.style.padding = 'var(--space-6)';
-  card.innerHTML = `
-    <div style="margin-bottom: var(--space-6);">
-      <h3 style="font-size: var(--text-lg); font-weight: var(--font-bold);">Request #REQ-1051: AWS Dedicated Host Reservation ($24,000)</h3>
-      <div style="font-size: var(--text-xs); color: var(--text-muted); margin-top: 4px;">Initiated by requester@omnea.ai • Policy: Tier 2 Infrastructure Spend</div>
-    </div>
+  const listWrap = document.createElement('div');
+  listWrap.innerHTML = `<div class="skeleton" style="height: 220px; border-radius: var(--radius-md);"></div>`;
+  container.appendChild(listWrap);
 
-    <div class="steps-grid" style="margin-bottom: var(--space-8);">
-      <div class="step-card" style="border-color: var(--success-border);">
-        <div class="step-number" style="background-color: var(--success);">✓</div>
-        <h4 class="step-title">1. Intake Extraction</h4>
-        <p class="step-desc">Classified as Cloud Infrastructure. Line items parsed in 1.2s.</p>
-        <span class="badge badge-compliant" style="margin-top: 8px;">Passed</span>
-      </div>
+  try {
+    const res = await requestsApi.getRequests();
+    const items = Array.isArray(res) ? res : (res?.items || []);
+    listWrap.innerHTML = '';
 
-      <div class="step-card" style="border-color: var(--warning-border);">
-        <div class="step-number" style="background-color: var(--warning);">2</div>
-        <h4 class="step-title">2. Parallel Review</h4>
-        <p class="step-desc">Legal: Approved. InfoSec: Approved. Finance: Human review required (>$20k limit).</p>
-        <span class="badge badge-needs_human" style="margin-top: 8px;">In Review</span>
-      </div>
+    if (items.length === 0) {
+      listWrap.innerHTML = `
+        <div class="empty-state">
+          <h3 class="empty-state-title">No Active Requests</h3>
+          <p class="empty-state-desc">Submit your first procurement request to track its multi-agent evaluation lifecycle.</p>
+          <a href="#/app/requests/new" class="btn btn-primary">Start Intake</a>
+        </div>
+      `;
+      return;
+    }
 
-      <div class="step-card">
-        <div class="step-number" style="background-color: var(--text-muted);">3</div>
-        <h4 class="step-title">3. ERP PO Generation</h4>
-        <p class="step-desc">Pending Finance sign-off. NetSuite connector queued.</p>
-        <span class="badge badge-neutral" style="margin-top: 8px;">Pending</span>
-      </div>
-    </div>
-  `;
-  container.appendChild(card);
+    items.slice(0, 10).forEach(r => {
+      const p = r.payload || {};
+      const card = document.createElement('div');
+      card.className = 'table-card';
+      card.style.cssText = 'padding: var(--space-4); margin-bottom: var(--space-3); display: flex; justify-content: space-between; align-items: center; gap: var(--space-4);';
+      card.innerHTML = `
+        <div>
+          <div style="font-weight: var(--font-bold);">${escapeHtml(p.vendor_name || 'Unknown Vendor')} (${escapeHtml(String(p.estimated_spend ?? 0))} ${escapeHtml(p.currency || 'USD')})</div>
+          <div style="font-size: var(--text-xs); color: var(--text-muted);">Request #${escapeHtml(String(r.id).slice(0, 8))} • ${escapeHtml(p.department || 'General')} • ${r.created_at ? new Date(r.created_at).toLocaleString() : ''}</div>
+        </div>
+        <div style="display: flex; align-items: center; gap: var(--space-3);">
+          <span class="badge badge-${escapeHtml(r.status || 'draft')}">${escapeHtml(r.status || 'draft')}</span>
+          <a href="#/app/requests/${escapeHtml(r.id)}" class="btn btn-secondary btn-sm">Inspect Timeline</a>
+        </div>
+      `;
+      listWrap.appendChild(card);
+    });
+  } catch (err) {
+    listWrap.innerHTML = `<div class="empty-state"><p class="empty-state-desc">${escapeHtml(err.message || 'Failed to load lifecycle status')}</p></div>`;
+  }
 }
 
 function _openRequestDetailModal(request) {
@@ -427,147 +362,115 @@ function _renderApproverView(container, subRoute) {
   renderApproverInbox(container);
 }
 
-function _renderMultiAgentAdviceInspector(container) {
+async function _renderMultiAgentAdviceInspector(container) {
   const header = document.createElement('div');
   header.className = 'page-header';
   header.innerHTML = `
     <div>
       <h1 class="page-title">Multi-Agent Advice Inspector</h1>
-      <p class="page-description">Deep-dive into concurrent deliberation traces, model reasoning, and risk score breakdowns.</p>
+      <p class="page-description">Live agent verdicts and reasoning from pending approval steps.</p>
     </div>
     <a href="#/app/approvals" class="btn btn-secondary">Back to Approvals Queue</a>
   `;
   container.appendChild(header);
 
-  const card = document.createElement('div');
-  card.className = 'table-card';
-  card.style.padding = 'var(--space-6)';
-  card.innerHTML = `
-    <div style="margin-bottom: var(--space-6); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: var(--space-4);">
-      <div>
-        <h2 style="font-size: var(--text-xl); font-weight: var(--font-bold);">Snowflake Analytics Renewal ($45,000/yr)</h2>
-        <div style="font-size: var(--text-xs); color: var(--text-muted); margin-top: 2px;">Target ERP: Oracle NetSuite • Tenant: Acme Corp</div>
-      </div>
-      <div style="display: flex; gap: var(--space-2);">
-        <button type="button" class="btn btn-danger btn-sm" id="inspector-reject-btn">Reject Request</button>
-        <button type="button" class="btn btn-primary btn-sm" id="inspector-approve-btn">Authorize & Sign Off</button>
-      </div>
-    </div>
+  const listWrap = document.createElement('div');
+  listWrap.innerHTML = `<div class="skeleton" style="height: 200px; border-radius: var(--radius-md);"></div>`;
+  container.appendChild(listWrap);
 
-    <div class="features-grid" style="grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));">
-      <div class="feature-card">
-        <div class="agent-card-header">
-          <div class="agent-avatar agent-classifier">IC</div>
-          <div>
-            <div class="agent-name">Intake Intent Classifier</div>
-            <div class="agent-domain">Confidence: 99.4%</div>
-          </div>
+  try {
+    const res = await approvalsApi.getPending();
+    const items = res?.pending_approvals || [];
+    listWrap.innerHTML = '';
+
+    if (items.length === 0) {
+      listWrap.innerHTML = `
+        <div class="empty-state">
+          <h3 class="empty-state-title">No Pending Agent Evaluations</h3>
+          <p class="empty-state-desc">All approval steps have been decided.</p>
         </div>
-        <p class="agent-desc">
-          Matched entity: Snowflake Inc. Verified category: Data Warehousing.
-          Line items parsed: 50 TB Storage + compute credits. No duplication detected in active catalog.
-        </p>
-        <span class="badge badge-compliant" style="margin-top: 12px;">Valid Intent</span>
-      </div>
+      `;
+      return;
+    }
 
-      <div class="feature-card">
-        <div class="agent-card-header">
-          <div class="agent-avatar agent-legal">LR</div>
+    items.forEach(step => {
+      const av = step.agent_verdict || {};
+      const reasons = Array.isArray(av.reasons) ? av.reasons : [];
+      const card = document.createElement('div');
+      card.className = 'table-card';
+      card.style.cssText = 'padding: var(--space-5); margin-bottom: var(--space-4);';
+      card.innerHTML = `
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--space-3);">
           <div>
-            <div class="agent-name">Legal Reviewer</div>
-            <div class="agent-domain">Verdict: Compliant</div>
+            <strong>${escapeHtml(step.vendor_name || 'Unknown Vendor')}</strong>
+            <span style="color: var(--text-muted); font-size: var(--text-xs); margin-left: 8px;">Stage: ${escapeHtml(step.step_name)} • $${Number(step.estimated_spend || 0).toLocaleString()} ${escapeHtml(step.currency || 'USD')}</span>
           </div>
+          <a href="#/app/requests/${escapeHtml(step.request_id)}" class="btn btn-primary btn-sm">Inspect Full Request</a>
         </div>
-        <p class="agent-desc">
-          Analyzed standard MSA redline. Liability cap: 2x annual spend ($90,000).
-          Indemnification for IP claims: Uncapped mutual. Governing law: Delaware. Zero red flags.
-        </p>
-        <span class="badge badge-compliant" style="margin-top: 12px;">Legal Pass</span>
-      </div>
-
-      <div class="feature-card">
-        <div class="agent-card-header">
-          <div class="agent-avatar agent-security">SR</div>
-          <div>
-            <div class="agent-name">Security Reviewer</div>
-            <div class="agent-domain">Verdict: Compliant</div>
-          </div>
-        </div>
-        <p class="agent-desc">
-          SOC2 Type II report valid through Dec 2026. ISO 27001 verified.
-          Data stored in AWS us-east-1. AES-256 encryption at rest verified via vendor telemetry.
-        </p>
-        <span class="badge badge-compliant" style="margin-top: 12px;">Security Pass</span>
-      </div>
-
-      <div class="feature-card">
-        <div class="agent-card-header">
-          <div class="agent-avatar agent-finance">FA</div>
-          <div>
-            <div class="agent-name">Finance Admin</div>
-            <div class="agent-domain">Verdict: Threshold Escalate</div>
-          </div>
-        </div>
-        <p class="agent-desc">
-          Cost center: Engineering Data Platform. Total spend ($45,000) exceeds $25,000 auto-approval cap.
-          Department budget has $140,000 remaining headroom. Requires human sign-off.
-        </p>
-        <span class="badge badge-needs_human" style="margin-top: 12px;">Human Gate Required</span>
-      </div>
-    </div>
-  `;
-
-  card.querySelector('#inspector-approve-btn').addEventListener('click', () => {
-    toast.success('Procurement approved! PO dispatched to NetSuite.');
-    window.location.hash = '#/app/approvals';
-  });
-
-  card.querySelector('#inspector-reject-btn').addEventListener('click', () => {
-    toast.warning('Request rejected with reason logged.');
-    window.location.hash = '#/app/approvals';
-  });
-
-  container.appendChild(card);
+        <ul style="margin: 0; padding-left: var(--space-5); font-size: var(--text-sm); color: var(--text-secondary);">
+          ${reasons.map(r => `<li>${escapeHtml(r)}</li>`).join('') || '<li>Awaiting human decision</li>'}
+        </ul>
+      `;
+      listWrap.appendChild(card);
+    });
+  } catch (err) {
+    listWrap.innerHTML = `<div class="empty-state"><p class="empty-state-desc">${escapeHtml(err.message || 'Failed to load inspector')}</p></div>`;
+  }
 }
 
-function _renderApprovalHistory(container) {
+async function _renderApprovalHistory(container) {
   const header = document.createElement('div');
   header.className = 'page-header';
   header.innerHTML = `
     <div>
       <h1 class="page-title">Approval Audit History</h1>
-      <p class="page-description">Historical ledger of all approved and rejected requests with cryptographic timestamps.</p>
+      <p class="page-description">Live ledger of decided procurement requests.</p>
     </div>
+    <a href="#/app/approvals" class="btn btn-secondary">Pending Queue</a>
   `;
   container.appendChild(header);
 
   const tableContainer = document.createElement('div');
   container.appendChild(tableContainer);
 
-  const historyData = [
-    { id: 'APV-198', vendor: 'GitHub Enterprise Copilot', amount: '$5,950', decision: 'approved', decided_by: 'approver@omnea.ai', date: '2026-11-10' },
-    { id: 'APV-199', vendor: 'Legacy BI Tool Renewal', amount: '$38,000', decision: 'rejected', decided_by: 'finance@omnea.ai', date: '2026-11-08' },
-    { id: 'APV-200', vendor: 'Datadog Enterprise APM', amount: '$14,500', decision: 'approved', decided_by: 'approver@omnea.ai', date: '2026-11-04' }
-  ];
+  try {
+    const res = await requestsApi.getRequests();
+    const items = (res?.items || []).filter(r => ['approved', 'rejected'].includes(r.status));
+    const historyData = items.map(r => {
+      const p = r.payload || {};
+      return {
+        id: String(r.id).slice(0, 8),
+        full_id: r.id,
+        vendor: p.vendor_name || 'Unknown Vendor',
+        amount: `$${Number(p.estimated_spend || 0).toLocaleString()} ${p.currency || 'USD'}`,
+        decision: r.status,
+        decided_by: r.requester_id || '',
+        date: r.updated_at ? new Date(r.updated_at).toLocaleString() : ''
+      };
+    });
 
-  new DataTable({
-    container: tableContainer,
-    title: 'Historical Approval Decisions',
-    data: historyData,
-    columns: [
-      { key: 'id', label: 'Approval ID', sortable: true },
-      { key: 'vendor', label: 'Vendor / Scope', sortable: true },
-      { key: 'amount', label: 'Spend', sortable: true },
-      {
-        key: 'decision',
-        label: 'Decision',
-        sortable: true,
-        render: (val) => `<span class="badge badge-${val === 'approved' ? 'compliant' : 'rejected'}">${escapeHtml(val)}</span>`
-      },
-      { key: 'decided_by', label: 'Sign-off Officer', sortable: true },
-      { key: 'date', label: 'Timestamp', sortable: true }
-    ]
-  });
+    new DataTable({
+      container: tableContainer,
+      title: 'Historical Approval Decisions',
+      emptyMessage: 'No approved or rejected requests recorded yet.',
+      data: historyData,
+      columns: [
+        { key: 'id', label: 'Request ID', sortable: true, render: (val, row) => `<a href="#/app/requests/${escapeHtml(row.full_id)}">#${escapeHtml(val)}</a>` },
+        { key: 'vendor', label: 'Vendor / Scope', sortable: true },
+        { key: 'amount', label: 'Spend', sortable: true },
+        {
+          key: 'decision',
+          label: 'Decision',
+          sortable: true,
+          render: (val) => `<span class="badge badge-${val === 'approved' ? 'compliant' : 'rejected'}">${escapeHtml(val)}</span>`
+        },
+        { key: 'decided_by', label: 'Requester', sortable: true },
+        { key: 'date', label: 'Updated At', sortable: true }
+      ]
+    });
+  } catch (err) {
+    tableContainer.innerHTML = `<div class="empty-state"><p class="empty-state-desc">${escapeHtml(err.message || 'Failed to load history')}</p></div>`;
+  }
 }
 
 function _openApprovalInspectModal(item) {
@@ -1554,103 +1457,43 @@ async function _initOrgSettingsInteractions(container) {
   ]).catch(() => {});
 }
 
-function _renderUserManagement(container) {
+async function _renderUserManagement(container) {
   const header = document.createElement('div');
   header.className = 'page-header';
   header.innerHTML = `
     <div>
       <h1 class="page-title">User & Role Management</h1>
-      <p class="page-description">Assign granular RBAC roles to team members within this tenant.</p>
+      <p class="page-description">View your active identity, manage tenant invitations, and inspect RBAC boundaries.</p>
     </div>
     <a href="#/app/admin/invitations" class="btn btn-primary">Invite Member</a>
   `;
   container.appendChild(header);
 
-  const tableContainer = document.createElement('div');
-  container.appendChild(tableContainer);
+  const card = document.createElement('div');
+  card.className = 'table-card';
+  card.style.padding = 'var(--space-6)';
+  card.innerHTML = `<div class="skeleton" style="height: 120px; border-radius: var(--radius-md);"></div>`;
+  container.appendChild(card);
 
-  const users = [
-    { email: 'admin@acme.com', name: 'Tenant Administrator', role: 'tenant_admin', status: 'active' },
-    { email: 'finance@acme.com', name: 'Finance Controller', role: 'finance_admin', status: 'active' },
-    { email: 'infosec@acme.com', name: 'Security Lead', role: 'security_reviewer', status: 'active' },
-    { email: 'legal@acme.com', name: 'General Counsel', role: 'legal_reviewer', status: 'active' },
-    { email: 'requester@acme.com', name: 'Software Engineer', role: 'requester', status: 'active' }
-  ];
-
-  new DataTable({
-    container: tableContainer,
-    title: 'Tenant Members & Assigned Roles',
-    data: users,
-    columns: [
-      { key: 'email', label: 'Email', sortable: true },
-      { key: 'name', label: 'Full Name', sortable: true },
-      {
-        key: 'role',
-        label: 'Assigned Role',
-        sortable: true,
-        render: (val) => `<span class="badge badge-info">${escapeHtml(val)}</span>`
-      },
-      {
-        key: 'status',
-        label: 'Status',
-        render: (val) => `<span class="badge badge-${escapeHtml(val)}">${escapeHtml(val)}</span>`
-      },
-      {
-        key: 'email',
-        label: 'Actions',
-        render: (email, row) => {
-          const btn = document.createElement('button');
-          btn.className = 'btn btn-secondary btn-sm';
-          btn.textContent = 'Manage Role';
-          btn.addEventListener('click', () => {
-            _openRoleChangeModal(row);
-          });
-          return btn;
-        }
-      }
-    ]
-  });
-}
-
-function _openRoleChangeModal(user) {
-  modal.open({
-    title: `Change Role: ${user.email}`,
-    bodyContent: `
-      <div style="display: flex; flex-direction: column; gap: var(--space-4);">
-        <div class="form-group">
-          <label class="form-label">Current Role: <strong>${escapeHtml(user.role)}</strong></label>
-        </div>
-        <div class="form-group">
-          <label class="form-label">Select New Role</label>
-          <select id="modal-role-select" class="form-select">
-            <option value="requester">requester</option>
-            <option value="approver">approver</option>
-            <option value="finance_admin">finance_admin</option>
-            <option value="security_reviewer">security_reviewer</option>
-            <option value="legal_reviewer">legal_reviewer</option>
-            <option value="tenant_admin">tenant_admin</option>
-          </select>
-        </div>
+  try {
+    const me = await authApi.getMe();
+    const roles = Array.isArray(me?.roles) ? me.roles : state.getRoles();
+    card.innerHTML = `
+      <h3 style="margin: 0 0 var(--space-3) 0; font-size: var(--text-base); font-weight: var(--font-bold);">Current Authenticated Seat</h3>
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: var(--space-4); font-size: var(--text-sm);">
+        <div><strong>Email:</strong> ${escapeHtml(me?.email || '')}</div>
+        <div><strong>Tenant ID:</strong> <code>${escapeHtml(me?.tenant_id || state.getTenantId())}</code></div>
+        <div><strong>Roles:</strong> ${roles.map(r => `<span class="badge badge-info">${escapeHtml(r)}</span>`).join(' ')}</div>
+        <div><strong>2FA (TOTP):</strong> <span class="badge ${me?.totp_enabled ? 'badge-compliant' : 'badge-warning'}">${me?.totp_enabled ? 'Enabled' : 'Not Configured'}</span></div>
       </div>
-    `,
-    footerButtons: [
-      {
-        text: 'Cancel',
-        variant: 'secondary',
-        onClick: ({ close }) => close()
-      },
-      {
-        text: 'Update Role',
-        variant: 'primary',
-        onClick: ({ close }) => {
-          const newRole = document.getElementById('modal-role-select').value;
-          toast.success(`Role for ${user.email} updated to ${newRole}`);
-          close();
-          window.location.reload();
-        }
-      }
-    ]
-  });
+      <div style="margin-top: var(--space-4); display: flex; gap: var(--space-2);">
+        <a href="#/app/admin/invitations" class="btn btn-primary btn-sm">Issue Role Invitation</a>
+        <a href="/admin/dashboard" target="_blank" class="btn btn-secondary btn-sm">Open Operations Console</a>
+      </div>
+    `;
+  } catch (err) {
+    card.innerHTML = `<p style="color: var(--danger); margin: 0;">${escapeHtml(err.message || 'Failed to load user profile')}</p>`;
+  }
 }
 
 function _renderInvitationsManagement(container) {
@@ -1707,69 +1550,111 @@ function _renderInvitationsManagement(container) {
   container.appendChild(formCard);
 }
 
-function _renderAuditChainLog(container) {
+async function _renderAuditChainLog(container) {
   const header = document.createElement('div');
   header.className = 'page-header';
   header.innerHTML = `
     <div>
       <h1 class="page-title">Cryptographic SHA-256 Audit Chain</h1>
-      <p class="page-description">Tamper-evident hash chain linking all decisions, agent evaluations, and human sign-offs.</p>
+      <p class="page-description">Live tamper-evident hash chain linking decisions, agent evaluations, and human sign-offs.</p>
     </div>
+    <span id="audit-chain-status-badge" class="badge badge-neutral">Verifying chain...</span>
   `;
   container.appendChild(header);
 
   const tableContainer = document.createElement('div');
+  tableContainer.innerHTML = `<div class="skeleton" style="height: 220px; border-radius: var(--radius-md);"></div>`;
   container.appendChild(tableContainer);
 
-  const blocks = [
-    { blockIndex: 104, eventType: 'PO_GENERATED', payloadHash: '8f4c2810a4e76d91bb350c38481ffbc4465d64e9', parentHash: '9a2e3745...', verified: true, date: '2026-11-18 10:45:12' },
-    { blockIndex: 103, eventType: 'APPROVAL_RECORDED', payloadHash: '7b3d1629c3d65e80aa249b27370eea3354c53d8', parentHash: '3c1f28...', verified: true, date: '2026-11-18 10:40:05' },
-    { blockIndex: 102, eventType: 'MULTI_AGENT_CONSENSUS', payloadHash: '6a1c0518b2c54d7999138a16269dda2243b42c7', parentHash: '2b0e17...', verified: true, date: '2026-11-18 10:39:58' },
-    { blockIndex: 101, eventType: 'INTAKE_REQUEST_INGESTED', payloadHash: '590b9407a1b43c6888027905158cca1132a31b6', parentHash: '1a9d06...', verified: true, date: '2026-11-18 10:39:56' }
-  ];
+  try {
+    const [chainRes, exportRes] = await Promise.all([
+      adminApi.getAuditChain().catch(() => null),
+      developerApi.exportAudit('json').catch(() => null)
+    ]);
 
-  new DataTable({
-    container: tableContainer,
-    title: 'Immutable Audit Hash Ledger',
-    data: blocks,
-    columns: [
-      { key: 'blockIndex', label: 'Block #', sortable: true },
-      { key: 'eventType', label: 'Event Classification', sortable: true },
-      {
-        key: 'payloadHash',
-        label: 'SHA-256 Payload Hash',
-        render: (val) => `<code style="font-size:11px;">${escapeHtml(val.slice(0, 16))}...</code>`
-      },
-      {
-        key: 'verified',
-        label: 'Hash Integrity',
-        render: (val) => `<span class="badge badge-compliant"><span class="badge-dot"></span>Verified Chain</span>`
-      },
-      { key: 'date', label: 'Block Timestamp', sortable: true }
-    ]
-  });
+    const badge = document.getElementById('audit-chain-status-badge');
+    if (badge && chainRes) {
+      badge.className = `badge ${chainRes.is_valid ? 'badge-compliant' : 'badge-danger'}`;
+      badge.textContent = chainRes.is_valid
+        ? `Verified (${chainRes.total_entries} entries)`
+        : `Tampered at #${chainRes.tampered_sequence}`;
+    }
+
+    const entries =
+      Array.isArray(chainRes?.entries) && chainRes.entries.length > 0
+        ? chainRes.entries
+        : Array.isArray(exportRes?.entries)
+        ? exportRes.entries
+        : Array.isArray(exportRes?.items)
+        ? exportRes.items
+        : Array.isArray(exportRes)
+        ? exportRes
+        : [];
+    const blocks = entries.map((e, idx) => ({
+      blockIndex: e.sequence_number ?? e.sequence_num ?? e.sequence ?? (idx + 1),
+      eventType: e.action || e.event_type || 'AUDIT_EVENT',
+      payloadHash: e.entry_hash || e.hash || '—',
+      verified: chainRes ? Boolean(chainRes.is_valid) : true,
+      date: e.created_at ? new Date(e.created_at).toLocaleString() : ''
+    }));
+
+    tableContainer.innerHTML = '';
+    new DataTable({
+      container: tableContainer,
+      title: 'Immutable Audit Hash Ledger',
+      emptyMessage: 'No audit chain entries recorded yet for this tenant.',
+      data: blocks,
+      columns: [
+        { key: 'blockIndex', label: 'Seq #', sortable: true },
+        { key: 'eventType', label: 'Action', sortable: true },
+        {
+          key: 'payloadHash',
+          label: 'SHA-256 Entry Hash',
+          render: (val) => `<code style="font-size:11px;">${escapeHtml(String(val).slice(0, 20))}...</code>`
+        },
+        {
+          key: 'verified',
+          label: 'Hash Integrity',
+          render: (val) => `<span class="badge ${val ? 'badge-compliant' : 'badge-danger'}"><span class="badge-dot"></span>${val ? 'Verified Chain' : 'Mismatch'}</span>`
+        },
+        { key: 'date', label: 'Timestamp', sortable: true }
+      ]
+    });
+  } catch (err) {
+    tableContainer.innerHTML = `<div class="empty-state"><p class="empty-state-desc">${escapeHtml(err.message || 'Failed to load audit chain')}</p></div>`;
+  }
 }
 
-function _renderPolicyConfig(container) {
+async function _renderPolicyConfig(container) {
   const header = document.createElement('div');
   header.className = 'page-header';
   header.innerHTML = `
     <div>
       <h1 class="page-title">Policy Engine & Green Channel Configuration</h1>
-      <p class="page-description">Configure autonomous approval thresholds, agent evaluation pipelines, and compliance baselines.</p>
+      <p class="page-description">Inspect and update active autonomous approval caps backed by Finance Policy versioning.</p>
     </div>
+    <a href="#/app/finance/policies" class="btn btn-secondary">Open Policy-Drafting Agent</a>
   `;
   container.appendChild(header);
 
   const card = document.createElement('div');
   card.className = 'table-card';
   card.style.padding = 'var(--space-6)';
+  card.innerHTML = `<div class="skeleton" style="height: 180px; border-radius: var(--radius-md);"></div>`;
+  container.appendChild(card);
+
+  const active = await financeApi.getActivePolicy().catch(() => null);
+  const currentRules = active?.rules || {};
+  const currentCap = currentRules.agent_autonomous_cap ?? 100000;
+  const currentVersion = active?.version || 'v1.0';
+
   card.innerHTML = `
     <div style="max-width: 600px; display: flex; flex-direction: column; gap: var(--space-4);">
+      <div style="font-size: var(--text-xs); color: var(--text-muted);">Active Policy Version: <strong>${escapeHtml(currentVersion)}</strong></div>
       <div class="form-group">
-        <label class="form-label">Autonomous Green-Channel Spend Limit (USD)</label>
-        <input type="number" class="form-input" value="5000" id="policy-green-limit">
-        <div class="form-help">Requests below this limit auto-clear if all agents return compliant.</div>
+        <label class="form-label" for="policy-green-limit">Autonomous Agent Spend Limit (USD)</label>
+        <input type="number" class="form-input" value="${escapeHtml(String(currentCap))}" id="policy-green-limit" min="0" step="500">
+        <div class="form-help">Saved as a new versioned policy via Finance Policy Controls (weakening requires admin override).</div>
       </div>
 
       <div class="form-group">
@@ -1786,9 +1671,21 @@ function _renderPolicyConfig(container) {
     </div>
   `;
 
-  card.querySelector('#save-policy-btn').addEventListener('click', () => {
-    toast.success('Policy configurations updated.');
+  card.querySelector('#save-policy-btn').addEventListener('click', async () => {
+    const capVal = Number(card.querySelector('#policy-green-limit').value);
+    if (isNaN(capVal) || capVal <= 0) {
+      toast.warning('Enter a positive spend limit.');
+      return;
+    }
+    const nextRules = { ...currentRules, agent_autonomous_cap: capVal };
+    try {
+      await financeApi.confirmPolicy({
+        rules: nextRules,
+        admin_override: false
+      });
+      toast.success('New policy version activated.');
+    } catch (err) {
+      toast.error(err.message || 'Policy update rejected by weakening guard.');
+    }
   });
-
-  container.appendChild(card);
 }

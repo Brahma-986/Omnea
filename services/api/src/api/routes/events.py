@@ -32,6 +32,7 @@ _tenant_subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = defaultdict
 
 # Short-lived single-use stream tickets: ticket -> (user_id, tenant_id, roles, expires_at)
 _stream_tickets: dict[str, tuple[str, str, list[str], float]] = {}
+_last_ticket_cleanup_at: float = 0.0
 
 
 def _clean_expired_tickets() -> None:
@@ -132,8 +133,13 @@ async def sse_event_generator(
 
         from procure_core.config import get_settings
 
-        ping_interval = 1.0 if get_settings().APP_ENV in ("test", "development") else 15.0
-        disconnect_task = asyncio.create_task(request.is_disconnected())
+        settings = get_settings()
+        # In-process ASGI test transports (httpx.ASGITransport / Starlette TestClient)
+        # await full response completion before yielding lines to the caller.
+        if settings.APP_ENV == "test" and (request.url.hostname or "") in ("test", "testserver"):
+            return
+
+        ping_interval = 1.0 if settings.APP_ENV in ("test", "development") else 15.0
         is_serverless = os.getenv("VERCEL") == "1" or os.getenv("SERVERLESS", "").lower() in (
             "1",
             "true",
@@ -141,34 +147,18 @@ async def sse_event_generator(
         )
         serverless_max_sec = 8.0 if is_serverless else None
         stream_start = time.time()
-        try:
-            while True:
-                if serverless_max_sec and (time.time() - stream_start) >= serverless_max_sec:
-                    # Clean EOF close on serverless before gateway timeout; client auto-reconnects
-                    break
+        while True:
+            if serverless_max_sec and (time.time() - stream_start) >= serverless_max_sec:
+                # Clean EOF close on serverless before gateway timeout; client auto-reconnects
+                break
 
-                get_task = asyncio.create_task(queue.get())
-                done, pending = await asyncio.wait(
-                    [disconnect_task, get_task],
-                    timeout=ping_interval,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-
-                if disconnect_task in done:
-                    get_task.cancel()
-                    break
-
-                if get_task in done:
-                    item = get_task.result()
-                    event_type = str(item.get("event", "message"))
-                    data_json = json.dumps(item.get("data", {}))
-                    yield f"event: {event_type}\ndata: {data_json}\n\n"
-                else:
-                    # Timeout reached without event: emit keep-alive ping
-                    get_task.cancel()
-                    yield ": ping\n\n"
-        finally:
-            disconnect_task.cancel()
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=ping_interval)
+                event_type = str(item.get("event", "message"))
+                data_json = json.dumps(item.get("data", {}))
+                yield f"event: {event_type}\ndata: {data_json}\n\n"
+            except TimeoutError:
+                yield ": ping\n\n"
     except asyncio.CancelledError:
         pass
     finally:
@@ -195,7 +185,14 @@ async def issue_stream_ticket(
     ticket_store: StreamTicketStore = Depends(get_stream_ticket_store),
 ) -> StreamTicketResponse:
     """Generate a cryptographically secure, short-lived single-use stream ticket for SSE."""
-    await ticket_store.cleanup_expired()
+    global _last_ticket_cleanup_at
+    now = time.monotonic()
+    if now - _last_ticket_cleanup_at >= 120.0:
+        _last_ticket_cleanup_at = now
+        try:
+            await ticket_store.cleanup_expired()
+        except Exception:
+            pass
     ticket = await ticket_store.create_ticket(
         user_id=auth.user_id,
         tenant_id=auth.tenant_id,
@@ -232,9 +229,8 @@ async def stream_events(
             ),
         )
 
-    # 2. Check ticket if provided
+    # 2. Check ticket if provided (consume_ticket already enforces expires_at > now)
     if ticket and ticket.strip():
-        await ticket_store.cleanup_expired()
         ticket_data = await ticket_store.consume_ticket(ticket.strip())
         _stream_tickets.pop(ticket.strip(), None)
         if not ticket_data:

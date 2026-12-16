@@ -9,8 +9,12 @@
 import { state, escapeHtml } from '../state.js';
 import { requestsApi } from '../api.js';
 import { toast } from '../components/toast.js';
+import { nativeBridge } from '../native_bridge.js';
 
 export async function renderIntakeChat(container) {
+  const renderSeq = (container._intakeSeq || 0) + 1;
+  container._intakeSeq = renderSeq;
+
   container.innerHTML = `
     <div class="page-header">
       <div>
@@ -33,6 +37,7 @@ export async function renderIntakeChat(container) {
   `;
 
   const mainContent = container.querySelector('#intake-main-content');
+  if (!mainContent) return;
 
   // 1. Check LLM Connectivity
   let llmStatus = { connected: false };
@@ -43,7 +48,11 @@ export async function renderIntakeChat(container) {
     llmStatus = { connected: false, error: err.message };
   }
 
-  // 2. Safe Degradation: If not connected, render step-by-step setup guide and disable input
+  if (!container.isConnected || container._intakeSeq !== renderSeq || !mainContent.isConnected) {
+    return;
+  }
+
+  // 2. Safe Degradation: If not connected, render step-by-step setup guide and direct structured form fallback
   if (!llmStatus || !llmStatus.connected) {
     _renderNotConnectedCard(mainContent, llmStatus);
     return;
@@ -98,7 +107,99 @@ function _renderNotConnectedCard(container, statusInfo) {
         </div>
       </div>
     </div>
+
+    <div class="table-card" style="padding: var(--space-6); max-width: 800px; margin: var(--space-4) auto 0;">
+      <div style="margin-bottom: var(--space-4);">
+        <h3 style="font-size: var(--text-base); font-weight: var(--font-semibold); color: var(--text-primary); margin: 0;">
+          Submit Structured Request Directly (No LLM Required)
+        </h3>
+        <p style="font-size: var(--text-xs); color: var(--text-secondary); margin: 4px 0 0;">
+          Create a procurement request directly via the structured API with vendor matching, budget reservation, and approval routing.
+        </p>
+      </div>
+      <form id="direct-request-form">
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: var(--space-3);">
+          <div class="form-group">
+            <label class="form-label" for="direct-vendor-name">Vendor Name</label>
+            <input type="text" id="direct-vendor-name" class="form-input" placeholder="e.g. Datadog, Inc." required minlength="2">
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="direct-estimated-spend">Estimated Spend</label>
+            <input type="number" id="direct-estimated-spend" class="form-input" placeholder="25000" min="1" step="0.01" required>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="direct-currency">Currency</label>
+            <select id="direct-currency" class="form-select">
+              <option value="USD" selected>USD</option>
+              <option value="EUR">EUR</option>
+              <option value="GBP">GBP</option>
+              <option value="CAD">CAD</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="direct-department">Department</label>
+            <input type="text" id="direct-department" class="form-input" value="Engineering" required>
+          </div>
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="direct-description">Description &amp; Scope</label>
+          <textarea id="direct-description" class="form-textarea" rows="3" placeholder="e.g. Annual observability & monitoring subscription" required></textarea>
+        </div>
+        <div style="display: flex; justify-content: flex-end; gap: var(--space-2);">
+          <button type="submit" class="btn btn-primary" id="btn-submit-direct-request">Submit Structured Request</button>
+        </div>
+      </form>
+      <div id="direct-request-result" style="margin-top: var(--space-4);"></div>
+    </div>
   `;
+
+  const directForm = container.querySelector('#direct-request-form');
+  const directResult = container.querySelector('#direct-request-result');
+  if (directForm) {
+    directForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const submitBtn = directForm.querySelector('#btn-submit-direct-request');
+      const vendorName = directForm.querySelector('#direct-vendor-name').value.trim();
+      const spendVal = parseFloat(directForm.querySelector('#direct-estimated-spend').value);
+      const currency = directForm.querySelector('#direct-currency').value;
+      const department = directForm.querySelector('#direct-department').value.trim() || 'Engineering';
+      const description = directForm.querySelector('#direct-description').value.trim();
+
+      if (!vendorName || !Number.isFinite(spendVal) || spendVal <= 0) {
+        toast.error('Please enter a valid vendor name and positive spend amount.');
+        return;
+      }
+
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Submitting...';
+      try {
+        const res = await requestsApi.createRequest({
+          vendor_name: vendorName,
+          estimated_spend: spendVal,
+          currency,
+          department,
+          description,
+          justification: description,
+          attachments: []
+        });
+        toast.success('Procurement request submitted.');
+        if (directResult && res?.id) {
+          directResult.innerHTML = `
+            <div style="background: var(--success-bg); color: var(--success-text); border: 1px solid var(--success-border); border-radius: var(--radius-md); padding: var(--space-3); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: var(--space-2);">
+              <span>Request created (Status: <strong>${escapeHtml(res.status || 'in_review')}</strong>)</span>
+              <a href="#/app/requests/${escapeHtml(String(res.id))}" class="btn btn-primary btn-sm">Open Request Detail</a>
+            </div>
+          `;
+        }
+        directForm.reset();
+      } catch (err) {
+        toast.error(`Failed to submit request: ${err.message}`);
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Submit Structured Request';
+      }
+    });
+  }
 }
 
 /**
@@ -224,31 +325,48 @@ function _renderChatInterface(container, statusInfo) {
   const attachBtn = container.querySelector('#attach-file-btn');
   const attachmentPreview = container.querySelector('#chat-attachment-preview');
 
-  // File Attachment Handlers
-  attachBtn.addEventListener('click', () => fileInput.click());
-  fileInput.addEventListener('change', (e) => {
-    const file = e.target.files[0];
-    if (file) {
-      attachedFile = file;
-      attachmentPreview.style.display = 'flex';
-      attachmentPreview.innerHTML = `
-        <div class="chat-attachment-pill">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-            <polyline points="14 2 14 8 20 8"></polyline>
-          </svg>
-          <span style="font-weight: var(--font-medium);">${escapeHtml(file.name)}</span>
-          <span style="color: var(--text-muted); font-size: var(--text-xs);">(${Math.round(file.size / 1024)} KB)</span>
-          <button type="button" class="pill-remove-btn" aria-label="Remove attachment">&times;</button>
-        </div>
-      `;
-      attachmentPreview.querySelector('.pill-remove-btn').addEventListener('click', () => {
-        attachedFile = null;
-        fileInput.value = '';
-        attachmentPreview.style.display = 'none';
-        attachmentPreview.innerHTML = '';
-      });
+  // File Attachment Handlers (supports native Capacitor file picker + web file input)
+  function setAttachedFile(file) {
+    if (!file) return;
+    attachedFile = file;
+    attachmentPreview.style.display = 'flex';
+    attachmentPreview.innerHTML = `
+      <div class="chat-attachment-pill">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+          <polyline points="14 2 14 8 20 8"></polyline>
+        </svg>
+        <span style="font-weight: var(--font-medium);">${escapeHtml(file.name)}</span>
+        <span style="color: var(--text-muted); font-size: var(--text-xs);">(${Math.max(1, Math.round(file.size / 1024))} KB)</span>
+        <button type="button" class="pill-remove-btn" aria-label="Remove attachment">&times;</button>
+      </div>
+    `;
+    attachmentPreview.querySelector('.pill-remove-btn').addEventListener('click', () => {
+      attachedFile = null;
+      fileInput.value = '';
+      attachmentPreview.style.display = 'none';
+      attachmentPreview.innerHTML = '';
+    });
+  }
+
+  attachBtn.addEventListener('click', async () => {
+    if (nativeBridge.isNativeFilePickerAvailable()) {
+      try {
+        const picked = await nativeBridge.pickNativeAttachment({
+          types: ['application/pdf', 'image/png', 'image/jpeg', 'image/webp']
+        });
+        if (picked) {
+          setAttachedFile(picked);
+        }
+      } catch (err) {
+        toast.error(err?.message || 'Unable to read selected file.');
+      }
+      return;
     }
+    fileInput.click();
+  });
+  fileInput.addEventListener('change', (e) => {
+    setAttachedFile(e.target.files[0]);
   });
 
   // Enter to send (Shift+Enter for newline)
@@ -317,10 +435,29 @@ function _renderChatInterface(container, statusInfo) {
     setTimeout(() => updateStepper(2), 600);
 
     try {
+      const attachmentsPayload = [];
+      if (attachedFile) {
+        const contentBase64 = await new Promise((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const resStr = String(reader.result || '');
+            const idx = resStr.indexOf(',');
+            resolve(idx >= 0 ? resStr.slice(idx + 1) : resStr);
+          };
+          reader.onerror = () => resolve('');
+          reader.readAsDataURL(attachedFile);
+        });
+        attachmentsPayload.push({
+          filename: attachedFile.name,
+          size: attachedFile.size,
+          content_base64: contentBase64
+        });
+      }
+
       const payload = {
-        message: text,
+        message: text || `Attached quote: ${attachedFile?.name || ''}`,
         session_id: sessionId,
-        attachments: attachedFile ? [{ filename: attachedFile.name, size: attachedFile.size }] : []
+        attachments: attachmentsPayload
       };
 
       const res = await requestsApi.postIntakeChat(payload);
@@ -380,13 +517,12 @@ function _renderChatInterface(container, statusInfo) {
     setTimeout(() => updateStepper(2), 250);
     setTimeout(() => updateStepper(3), 500);
 
-    // Merge original text with clarification
-    const mergedText = `${originalMessageText}\n\nClarification reply:\n${replyText.trim()}`;
-    originalMessageText = mergedText;
+    // Update local history; backend merges prev_intent_row.raw_text via session_id
+    originalMessageText = `${originalMessageText}\n\nClarification reply:\n${replyText.trim()}`;
 
     try {
       const res = await requestsApi.postIntakeChat({
-        message: mergedText,
+        message: replyText.trim(),
         session_id: sessionId
       });
 
@@ -508,13 +644,13 @@ function _renderClarificationNeeded(messagesList, res, onReplyCallback) {
       ${fieldsHtml}
 
       <!-- In-Thread Reply Input Form -->
-      <form class="in-thread-reply-form" style="margin-top: var(--space-4); display: flex; gap: var(--space-2);">
+      <form class="in-thread-reply-form" style="margin-top: var(--space-4); display: flex; flex-wrap: wrap; gap: var(--space-2);">
         <input
           type="text"
           class="form-input in-thread-input"
           placeholder="Reply to clarifying question (e.g. $48,000 USD/year)..."
           required
-          style="flex: 1;"
+          style="flex: 1 1 180px; min-width: 0;"
         >
         <button type="submit" class="btn btn-primary in-thread-send-btn">
           Send Reply
@@ -567,17 +703,17 @@ function _renderCreatedSuccess(messagesList, res) {
         Your request has been dispatched to autonomous reviewer agents (Finance, Security, Legal) and queued for approval.
       </p>
 
-      <div style="background-color: var(--bg-subtle); padding: var(--space-3); border-radius: var(--radius-md); margin-bottom: var(--space-4); display: flex; justify-content: space-between; align-items: center;">
-        <div>
+      <div style="background-color: var(--bg-subtle); padding: var(--space-3); border-radius: var(--radius-md); margin-bottom: var(--space-4); display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--space-2);">
+        <div style="min-width: 0; flex: 1 1 180px;">
           <span style="font-size: var(--text-xs); color: var(--text-muted); text-transform: uppercase;">Request Identifier:</span>
-          <div style="font-family: var(--font-mono); font-weight: var(--font-bold); font-size: var(--text-sm); color: var(--brand-primary);">${escapeHtml(reqId)}</div>
+          <div style="font-family: var(--font-mono); font-weight: var(--font-bold); font-size: var(--text-xs); color: var(--brand-primary); overflow-wrap: anywhere; word-break: break-all;">${escapeHtml(reqId)}</div>
         </div>
         <span class="badge badge-compliant">Status: In Review</span>
       </div>
 
       ${fieldsHtml}
 
-      <div style="display: flex; gap: var(--space-3); margin-top: var(--space-4);">
+      <div style="display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-4);">
         <a href="#/app/requests/${escapeHtml(reqId)}" class="btn btn-primary" id="btn-view-created-request">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>

@@ -17,6 +17,7 @@ import { vendorApi } from '../api.js';
 import { toast } from '../components/toast.js';
 import { modal } from '../components/modal.js';
 import { renderTable } from '../components/table.js';
+import { nativeBridge } from '../native_bridge.js';
 
 let activeTab = 'documents';
 let selectedDocumentId = null;
@@ -34,6 +35,10 @@ function escapeHtml(str) {
 }
 
 export async function renderSecurityView(container, tab = 'documents', docId = null) {
+  const secSeq = (container._secRenderSeq || 0) + 1;
+  container._secRenderSeq = secSeq;
+  const isCurrent = () => container.isConnected && container._secRenderSeq === secSeq;
+
   activeTab = tab;
   if (docId) selectedDocumentId = docId;
   container.innerHTML = '';
@@ -93,6 +98,7 @@ export async function renderSecurityView(container, tab = 'documents', docId = n
 
   const contentArea = wrapper.querySelector('#security-tab-content');
   if (!contentArea) return;
+  contentArea.innerHTML = `<div class="skeleton" style="height: 220px; border-radius: var(--radius-md);"></div>`;
 
   // Pre-load vendors
   try {
@@ -100,20 +106,21 @@ export async function renderSecurityView(container, tab = 'documents', docId = n
   } catch (err) {
     liveVendorsCache = [];
   }
+  if (!isCurrent() || !contentArea.isConnected) return;
 
   if (activeTab === 'documents') {
-    await _renderDocumentsTab(contentArea);
+    await _renderDocumentsTab(contentArea, isCurrent);
   } else if (activeTab === 'findings') {
-    await _renderFindingsTab(contentArea);
+    await _renderFindingsTab(contentArea, isCurrent);
   } else if (activeTab === 'risk-register') {
-    await _renderRiskRegisterTab(contentArea);
+    await _renderRiskRegisterTab(contentArea, isCurrent);
   }
 }
 
 /**
  * 1. Documents & Intake Tab (Drag and Drop + Live Pipeline Progress)
  */
-async function _renderDocumentsTab(container) {
+async function _renderDocumentsTab(container, isCurrent = () => container.isConnected) {
   const wrapper = document.createElement('div');
 
   // Pre-load security reviews
@@ -122,6 +129,7 @@ async function _renderDocumentsTab(container) {
   } catch (err) {
     liveDocumentsCache = [];
   }
+  if (!isCurrent()) return;
 
   wrapper.innerHTML = `
     <!-- Top: Upload / Intake Card -->
@@ -224,9 +232,8 @@ async function _renderDocumentsTab(container) {
     </div>
   `;
 
+  container.innerHTML = '';
   container.appendChild(wrapper);
-
-  // File Upload Handlers
   const dropZone = wrapper.querySelector('#drop-zone-pdf');
   const fileInput = wrapper.querySelector('#security-file-input');
   const dropLabel = wrapper.querySelector('#drop-zone-label');
@@ -241,7 +248,27 @@ async function _renderDocumentsTab(container) {
     uploadBtn.disabled = !(selectedFile && vendorSelect.value && doctypeSelect.value);
   }
 
-  dropZone.addEventListener('click', () => fileInput.click());
+  function setSelectedPdf(file) {
+    if (!file) return;
+    selectedFile = file;
+    dropLabel.textContent = `Selected: ${file.name} (${Math.max(1, Math.round(file.size / 1024))} KB)`;
+    updateBtnState();
+  }
+
+  dropZone.addEventListener('click', async () => {
+    if (nativeBridge.isNativeFilePickerAvailable()) {
+      try {
+        const picked = await nativeBridge.pickNativeAttachment({ types: ['application/pdf'] });
+        if (picked) {
+          setSelectedPdf(picked);
+        }
+      } catch (err) {
+        toast.error(err?.message || 'Unable to select PDF document.');
+      }
+      return;
+    }
+    fileInput.click();
+  });
 
   dropZone.addEventListener('dragover', e => {
     e.preventDefault();
@@ -260,17 +287,13 @@ async function _renderDocumentsTab(container) {
     dropZone.style.borderColor = 'var(--border-default)';
     dropZone.style.background = 'var(--bg-subtle)';
     if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      selectedFile = e.dataTransfer.files[0];
-      dropLabel.textContent = `Selected: ${selectedFile.name} (${Math.round(selectedFile.size / 1024)} KB)`;
-      updateBtnState();
+      setSelectedPdf(e.dataTransfer.files[0]);
     }
   });
 
   fileInput.addEventListener('change', () => {
     if (fileInput.files && fileInput.files[0]) {
-      selectedFile = fileInput.files[0];
-      dropLabel.textContent = `Selected: ${selectedFile.name} (${Math.round(selectedFile.size / 1024)} KB)`;
-      updateBtnState();
+      setSelectedPdf(fileInput.files[0]);
     }
   });
 
@@ -469,7 +492,7 @@ function _renderDocumentsTable(tableContainer) {
 /**
  * 2. Control Findings Tab & Evidence Viewer
  */
-async function _renderFindingsTab(container) {
+async function _renderFindingsTab(container, isCurrent = () => container.isConnected) {
   const wrapper = document.createElement('div');
 
   let currentDoc = null;
@@ -487,6 +510,7 @@ async function _renderFindingsTab(container) {
       currentDoc = null;
     }
   }
+  if (!isCurrent()) return;
 
   wrapper.innerHTML = `
     <!-- Document Selector Header -->
@@ -528,6 +552,7 @@ async function _renderFindingsTab(container) {
     <div id="findings-container" style="display: flex; flex-direction: column; gap: var(--space-3);"></div>
   `;
 
+  container.innerHTML = '';
   container.appendChild(wrapper);
 
   const docSelect = wrapper.querySelector('#findings-doc-select');
@@ -678,15 +703,17 @@ async function _openEvidenceViewerModal(docId, pageNum, quoteToHighlight) {
 /**
  * 4. Vendor Risk Register Tab
  */
-async function _renderRiskRegisterTab(container) {
+async function _renderRiskRegisterTab(container, isCurrent = () => container.isConnected) {
   const wrapper = document.createElement('div');
 
   let riskItems = [];
   try {
-    riskItems = await securityApi.getRiskRegister();
+    const res = await securityApi.getRiskRegister();
+    riskItems = Array.isArray(res) ? res : (Array.isArray(res?.items) ? res.items : []);
   } catch (err) {
     riskItems = [];
   }
+  if (!isCurrent()) return;
 
   wrapper.innerHTML = `
     <div class="card" style="padding: var(--space-4); border: 1px solid var(--border-default); border-radius: var(--radius-md); background: var(--bg-surface);">
@@ -704,6 +731,7 @@ async function _renderRiskRegisterTab(container) {
     </div>
   `;
 
+  container.innerHTML = '';
   container.appendChild(wrapper);
 
   const columns = [

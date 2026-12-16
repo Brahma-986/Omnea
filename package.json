@@ -5,7 +5,11 @@
   "private": true,
   "scripts": {
     "build": "node scripts/build-frontend.js",
-    "test": "node --test"
+    "build:mobile": "npm --prefix apps/mobile run build:web",
+    "android:sync": "npm run build:mobile && npm --prefix apps/mobile run cap:sync",
+    "android:debug": "npm run android:sync && npm --prefix apps/mobile run android:debug",
+    "android:release": "npm --prefix apps/mobile run check:release && npm run android:sync && npm --prefix apps/mobile run android:release",
+    "test": "node desktop/test/test_electron_core.js"
   },
   "devDependencies": {}
 }

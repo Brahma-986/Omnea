@@ -67,12 +67,14 @@ async def test_golden_eval_suite() -> None:
 
         # Step 1: Classification
         cls_result = await classifier.classify(text)
+        print(f"  [{_case_id}] classify provider_response_id={llm_client.last_response_id}")
         if cls_result.classification.value == expected_cls:
             classification_hits += 1
 
         # Step 2: Extraction if purchase/renewal
         if expected_cls in ("new_purchase", "renewal"):
             fields, spend, _, _ = await extractor.extract(text)
+            print(f"  [{_case_id}] extract provider_response_id={llm_client.last_response_id}")
 
             # Vendor match
             if expected_vendor is None and fields.vendor_name is None:

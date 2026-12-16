@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime
 from typing import Any
@@ -18,6 +19,51 @@ from procure_core.db import get_async_session
 from procure_core.log_config import tenant_id_ctx
 from procure_core.security.tokens import decode_access_token
 
+# Short-lived in-memory caches for session status/CSRF and resolved RBAC roles
+# Avoids 4-6 redundant remote DB round-trips per API request while supporting instant invalidation.
+_AUTH_CACHE_TTL_SEC = 15.0
+_SESSION_CACHE: dict[str, tuple[bool, Any, str, float]] = {}
+_ROLES_CACHE: dict[tuple[str, str], tuple[set[str], float]] = {}
+
+
+def get_cached_session_info(session_id: str) -> tuple[bool, Any, str] | None:
+    if get_settings().APP_ENV == "test":
+        return None
+    entry = _SESSION_CACHE.get(session_id)
+    if not entry:
+        return None
+    is_revoked, expires_at, csrf_token, cached_at = entry
+    if time.monotonic() - cached_at > _AUTH_CACHE_TTL_SEC:
+        _SESSION_CACHE.pop(session_id, None)
+        return None
+    return (is_revoked, expires_at, csrf_token)
+
+
+def cache_session_info(session_id: str, is_revoked: bool, expires_at: Any, csrf_token: str) -> None:
+    if get_settings().APP_ENV == "test":
+        return
+    if len(_SESSION_CACHE) > 2048:
+        _SESSION_CACHE.clear()
+    _SESSION_CACHE[session_id] = (is_revoked, expires_at, csrf_token, time.monotonic())
+
+
+def invalidate_auth_caches(
+    session_id: str | None = None,
+    tenant_id: str | None = None,
+    user_id: str | None = None,
+) -> None:
+    if session_id:
+        _SESSION_CACHE.pop(str(session_id), None)
+    if tenant_id and user_id:
+        _ROLES_CACHE.pop((tenant_id, user_id), None)
+    elif tenant_id:
+        for k in [k for k in _ROLES_CACHE if k[0] == tenant_id]:
+            _ROLES_CACHE.pop(k, None)
+    elif user_id:
+        for k in [k for k in _ROLES_CACHE if k[1] == user_id]:
+            _ROLES_CACHE.pop(k, None)
+
+
 # =============================================================================
 # 1. Canonical Route Permissions Registry & Public Routes
 # =============================================================================
@@ -31,6 +77,13 @@ ROUTE_PERMISSIONS_REGISTRY: dict[tuple[str, str], str] = {
     ("POST", "/auth/refresh"): "public",
     ("POST", "/auth/forgot-password"): "public",
     ("POST", "/auth/reset-password"): "public",
+    ("POST", "/auth/account/delete"): "user:read",
+    ("DELETE", "/auth/account"): "user:read",
+    ("POST", "/auth/account/delete-request"): "public",
+    ("POST", "/auth/account/delete-confirm"): "public",
+    ("POST", "/auth/account/delete-with-credentials"): "public",
+    ("GET", "/privacy"): "public",
+    ("GET", "/account-deletion"): "public",
     ("GET", "/auth/me"): "user:read",
     ("POST", "/auth/totp/setup"): "user:read",
     ("POST", "/auth/totp/verify"): "user:read",
@@ -66,6 +119,9 @@ ROUTE_PERMISSIONS_REGISTRY: dict[tuple[str, str], str] = {
     ("POST", "/api/v1/events/ticket"): "user:read",
     ("GET", "/api/v1/notifications"): "user:read",
     ("POST", "/api/v1/notifications/{notification_id}/read"): "user:read",
+    ("GET", "/api/v1/notifications/devices"): "user:read",
+    ("POST", "/api/v1/notifications/devices"): "user:read",
+    ("DELETE", "/api/v1/notifications/devices"): "user:read",
     ("GET", "/api/v1/dashboard/metrics"): "user:read",
     ("GET", "/api/v1/dashboard/requests"): "user:read",
     ("GET", "/api/v1/dashboard/finance"): "finance:read",
@@ -80,10 +136,12 @@ ROUTE_PERMISSIONS_REGISTRY: dict[tuple[str, str], str] = {
     ("POST", "/api/v1/requests/{id}/comments"): "requests:create",
     ("GET", "/api/v1/approvals/pending"): "approvals:read",
     ("POST", "/api/v1/approvals/{step_id}/decide"): "approvals:decide",
+    ("POST", "/api/v1/approvals/{step_id}/assign"): "approvals:decide",
     ("GET", "/api/v1/approvals/delegation"): "approvals:read",
     ("POST", "/api/v1/approvals/delegation"): "approvals:decide",
     # Stage 4: Vendors, Finance, and Legal Endpoints
     ("GET", "/api/v1/vendors"): "vendors:read",
+    ("POST", "/api/v1/vendors"): "vendors:manage",
     ("GET", "/api/v1/vendors/graph"): "vendors:read",
     ("GET", "/api/v1/vendors/{id}"): "vendors:read",
     ("POST", "/api/v1/vendors/merge"): "vendors:manage",
@@ -506,15 +564,32 @@ def require_permission(
                 token_roles = list(payload.get("roles", []))
                 session_id = payload.get("session_id")
                 if session_id:
-                    sess_res = await session.execute(
-                        text("SELECT is_revoked, expires_at FROM sessions WHERE id = :sid"),
-                        {"sid": session_id},
-                    )
-                    sess_row = sess_res.mappings().first()
-                    if sess_row and (
-                        sess_row["is_revoked"]
-                        or (sess_row["expires_at"] and datetime.now(UTC) > sess_row["expires_at"])
-                    ):
+                    sid_str = str(session_id)
+                    cached_sess = get_cached_session_info(sid_str)
+                    if cached_sess is not None:
+                        is_revoked, expires_at, _ = cached_sess
+                    else:
+                        sess_res = await session.execute(
+                            text(
+                                "SELECT is_revoked, expires_at, csrf_token FROM sessions WHERE id = :sid"
+                            ),
+                            {"sid": session_id},
+                        )
+                        sess_row = sess_res.mappings().first()
+                        if sess_row:
+                            is_revoked = bool(sess_row["is_revoked"])
+                            expires_at = sess_row["expires_at"]
+                            cache_session_info(
+                                sid_str,
+                                is_revoked,
+                                expires_at,
+                                str(sess_row.get("csrf_token") or ""),
+                            )
+                        else:
+                            is_revoked = False
+                            expires_at = None
+
+                    if is_revoked or (expires_at and datetime.now(UTC) > expires_at):
                         raise HTTPException(
                             status_code=status.HTTP_401_UNAUTHORIZED,
                             detail="Session has been revoked or expired",
@@ -561,15 +636,29 @@ def require_permission(
         effective_tenant = token_tenant  # Tenant strictly from verified token claim
         tenant_id_ctx.set(effective_tenant)
 
-        # 3. Evaluate RBAC engine against database and registered role assignments
-        try:
-            roles = await RbacEngine.resolve_roles(
-                session=session,
-                tenant_id=effective_tenant,
-                user_id=user_id,
-            )
-        except Exception:
-            roles = set()
+        # 3. Evaluate RBAC engine against database and registered role assignments (with short TTL cache)
+        use_role_cache = get_settings().APP_ENV != "test"
+        cache_key = (effective_tenant, user_id)
+        cached_roles_entry = _ROLES_CACHE.get(cache_key) if use_role_cache else None
+        if cached_roles_entry and (time.monotonic() - cached_roles_entry[1] <= _AUTH_CACHE_TTL_SEC):
+            roles = set(cached_roles_entry[0])
+        else:
+            try:
+                roles = await RbacEngine.resolve_roles(
+                    session=session,
+                    tenant_id=effective_tenant,
+                    user_id=user_id,
+                )
+                if use_role_cache:
+                    if len(_ROLES_CACHE) > 2048:
+                        _ROLES_CACHE.clear()
+                    _ROLES_CACHE[cache_key] = (set(roles), time.monotonic())
+            except Exception:
+                try:
+                    await session.rollback()
+                except Exception:
+                    pass
+                roles = set()
 
         if token_roles:
             roles.update(token_roles)
@@ -585,11 +674,18 @@ def require_permission(
                 detail=f"Forbidden: User '{user_id}' lacks required permission '{permission_code}'",
             )
 
-        # Set session RLS tenant context
-        await session.execute(
-            text("SELECT set_config('app.tenant_id', :t, true);"),
-            {"t": effective_tenant},
-        )
+        # Set session RLS tenant context (recover cleanly if prior optional RBAC query invalidated tx)
+        try:
+            await session.execute(
+                text("SELECT set_config('app.tenant_id', :t, true);"),
+                {"t": effective_tenant},
+            )
+        except Exception:
+            await session.rollback()
+            await session.execute(
+                text("SELECT set_config('app.tenant_id', :t, true);"),
+                {"t": effective_tenant},
+            )
 
         return AuthContext(
             user_id=user_id,

@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>Privacy Policy — Omnea Procurement Platform</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+  <header class="public-nav">
+    <a href="/" class="public-logo">
+      <div class="sidebar-logo-icon">Ω</div>
+      <span>Omnea</span>
+    </a>
+    <div style="display: flex; align-items: center; gap: var(--space-3);">
+      <a href="/account-deletion" class="btn btn-secondary btn-sm">Account Deletion</a>
+      <a href="/#/login" class="btn btn-primary btn-sm">Sign In</a>
+    </div>
+  </header>
+
+  <main style="max-width: 820px; margin: 0 auto; padding: var(--space-6) var(--space-4);">
+    <article class="card">
+      <div class="card-body" style="display: flex; flex-direction: column; gap: var(--space-4); line-height: 1.6;">
+        <h1 style="margin: 0; font-size: var(--text-2xl);">Omnea Privacy Policy</h1>
+        <p style="margin: 0; color: var(--text-muted); font-size: var(--text-xs);">
+          Effective Date: December 15, 2026 &middot; Contact: privacy@omnea.ai
+        </p>
+
+        <section>
+          <h2 style="font-size: var(--text-lg);">1. Information We Collect</h2>
+          <ul>
+            <li><strong>Account Information:</strong> Organization workspace identifier, work email address, full name, role assignments, and authentication credentials (Argon2id password hashes and optional TOTP two-factor secrets).</li>
+            <li><strong>Procurement Request Content:</strong> Request titles, descriptions, amounts, comments, vendor selections, and approval or delegation decisions submitted via the web console, Android app, or enabled workspace ingress integrations.</li>
+            <li><strong>Uploaded Documents:</strong> Quotes, contracts, and security review documents (such as SOC 2 PDF reports) uploaded by authorized organization users (up to 50 MB per file).</li>
+            <li><strong>Device &amp; Push Notification Tokens:</strong> Mobile Firebase Cloud Messaging (FCM) registration tokens (stored alongside a SHA-256 token hash, platform identifier, and notification preferences) when push notifications are enabled.</li>
+          </ul>
+        </section>
+
+        <section>
+          <h2 style="font-size: var(--text-lg);">2. How We Use Information</h2>
+          <ul>
+            <li>Authenticate users, enforce role-based access control (RBAC) and PostgreSQL Row-Level Security (RLS) tenant isolation, and protect sessions against CSRF and unauthorized access.</li>
+            <li>Process conversational procurement intake, extract structured request metadata, route multi-stage approvals, and analyze uploaded compliance documents.</li>
+            <li>Synchronize approved purchase orders and financial commitments with an organization's configured ERP connector.</li>
+            <li>Deliver transactional workflow emails and optional mobile push alerts for pending approvals and request updates.</li>
+          </ul>
+        </section>
+
+        <section>
+          <h2 style="font-size: var(--text-lg);">3. Storage, Encryption &amp; Retention</h2>
+          <ul>
+            <li><strong>Encryption in Transit:</strong> All web and Android API traffic uses HTTPS/TLS. Android release builds enforce cleartext traffic disabled and system-trusted certificate authorities.</li>
+            <li><strong>On-Device Token Security:</strong> Mobile session tokens are stored in Android Keystore via native secure storage—never in browser localStorage or query URLs.</li>
+            <li><strong>Retention Windows:</strong> Short-lived access JWTs expire after 15 minutes; rotating refresh sessions expire after 7 days; inbound webhook queue records retain for 7 days by default; push tokens are deactivated on sign-out and deleted upon account deletion.</li>
+            <li><strong>Audit Integrity:</strong> Append-only cryptographic SHA-256 hash-chained audit logs preserve tamper-evident procurement history without storing plaintext credentials.</li>
+          </ul>
+        </section>
+
+        <section>
+          <h2 style="font-size: var(--text-lg);">4. Third-Party Service Providers</h2>
+          <ul>
+            <li><strong>LLM Provider:</strong> Configured via LiteLLM (such as Google Gemini models) to extract structured procurement intent and TPRM findings from authorized inputs. Telemetry is disabled on the client wrapper.</li>
+            <li><strong>Transactional Email Provider:</strong> Configured organization email delivery provider (Resend, Postmark, or AWS SES) for verification, password resets, invitations, and approval notifications.</li>
+            <li><strong>Firebase Cloud Messaging (Google Firebase):</strong> Delivers optional push notifications to Android devices using registered device tokens.</li>
+          </ul>
+        </section>
+
+        <section>
+          <h2 style="font-size: var(--text-lg);">5. Account &amp; Data Deletion</h2>
+          <p>
+            Users may permanently delete their Omnea account, credentials, TOTP secrets, active sessions, notification preferences, and registered device push tokens at any time:
+          </p>
+          <ul>
+            <li><strong>In-App:</strong> Sign in, open the User Menu, select <strong>Account &amp; Data Deletion</strong> (<code>#/app/account-deletion</code>), and confirm permanent deletion.</li>
+            <li><strong>Public Web Request:</strong> Visit <a href="/account-deletion">/account-deletion</a> if you no longer have the mobile app installed.</li>
+          </ul>
+          <p style="font-size: var(--text-sm); color: var(--text-secondary);">
+            For privacy inquiries or tenant-wide workspace erasure requests, contact <a href="mailto:privacy@omnea.ai">privacy@omnea.ai</a>.
+          </p>
+        </section>
+      </div>
+    </article>
+  </main>
+</body>
+</html>

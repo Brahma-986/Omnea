@@ -168,31 +168,28 @@ async def test_sse_stream_has_no_token_in_url_and_updates_arrive(
 
     page.on("request", on_request)
 
-    # 3. Navigate to app page and bootstrap authenticated session
-    await page.goto(f"{live_server}/app")
-    await page.evaluate(
-        """({ token, tenantId, userId, email, roles }) => {
-            localStorage.setItem('omnea_token', token);
-            localStorage.setItem('omnea_tenant_id', tenantId);
-            localStorage.setItem('omnea_user', JSON.stringify({ id: userId, email: email, tenant_id: tenantId }));
-            localStorage.setItem('omnea_roles', JSON.stringify(roles));
-            localStorage.setItem('omnea_active_role', roles[0] || 'tenant_admin');
-        }""",
-        {
-            "token": token,
-            "tenantId": tenant_id,
-            "userId": user_id,
-            "email": admin_email,
-            "roles": roles,
-        },
-    )
-
-    # Reload page so state.js initializes SSE stream
-    await page.reload()
+    # 3. Navigate to login page and authenticate via form (sets httpOnly cookie + in-memory session, no localStorage tokens)
+    await page.goto(f"{live_server}/#/login")
+    await page.wait_for_selector("#login-form", timeout=10000)
+    await page.fill("#login-email", admin_email)
+    await page.fill("#login-password", admin_password)
+    await page.click("#login-submit-btn")
     await page.wait_for_selector(".app-sidebar", timeout=10000)
 
     # Wait for SSE connection request to be issued
     await page.wait_for_timeout(2000)
+
+    # Ensure zero auth tokens were stored in localStorage
+    ls_tokens = await page.evaluate(
+        """() => ({
+            token: localStorage.getItem('omnea_token'),
+            csrf: localStorage.getItem('omnea_csrf_token'),
+            refresh: localStorage.getItem('omnea_refresh_token'),
+        })"""
+    )
+    assert ls_tokens["token"] is None
+    assert ls_tokens["csrf"] is None
+    assert ls_tokens["refresh"] is None
 
     # 4. Core assertion: Request URL must NOT contain raw token or JWT
     assert len(stream_urls) > 0, "Expected at least one request to /api/v1/events/stream"
@@ -209,10 +206,11 @@ async def test_sse_stream_has_no_token_in_url_and_updates_arrive(
     event_result = await page.evaluate(
         """() => {
             return new Promise((resolve) => {
-                const token = localStorage.getItem('omnea_token');
+                const token = window.__omnea?.state?.getToken?.() || '';
                 fetch('/api/v1/events/ticket', {
                     method: 'POST',
-                    headers: { 'Authorization': 'Bearer ' + token }
+                    credentials: 'include',
+                    headers: token ? { 'Authorization': 'Bearer ' + token } : {}
                 })
                 .then(r => r.json())
                 .then(ticketData => {

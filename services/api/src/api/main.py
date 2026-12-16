@@ -1,22 +1,31 @@
 """FastAPI main application entrypoint."""
 
+import hmac
 import mimetypes
 import os
+import sys
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import UTC
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 
-from api.permissions import verify_route_declared_and_permitted
+from api.permissions import (
+    cache_session_info,
+    get_cached_session_info,
+    verify_route_declared_and_permitted,
+)
 from api.rate_limiting import RateLimitMiddleware
 from api.routes.admin import router as admin_router
 from api.routes.agent_runs import router as agent_runs_router
@@ -44,7 +53,7 @@ from api.routes.vendors import router as vendors_router
 from api.routes.webhooks import router as webhooks_router
 from procure_agents.llm.spend_cap import LLMSpendBudgetExceededError
 from procure_core.config import get_settings
-from procure_core.db import dispose_async_engine
+from procure_core.db import dispose_async_engine, get_async_session_factory
 from procure_core.log_config import get_logger, request_id_ctx, setup_logging, tenant_id_ctx
 from procure_core.security.tokens import decode_access_token
 from workers.approval.slack_interactions import slack_router
@@ -53,6 +62,8 @@ logger = get_logger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 INDEX_HTML_PATH = STATIC_DIR / "index.html"
+PRIVACY_HTML_PATH = STATIC_DIR / "privacy.html"
+ACCOUNT_DELETION_HTML_PATH = STATIC_DIR / "account-deletion.html"
 SWAGGER_INDEX_PATH = STATIC_DIR / "swagger" / "index.html"
 
 # Explicitly ensure correct MIME types for static assets under strict CSP / nosniff
@@ -75,23 +86,43 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     await dispose_async_engine()
 
 
+DEFAULT_DEPLOYED_ORIGIN = "https://omnea-h1r29x46v-brahma-bathijas-projects.vercel.app"
+
+
+def _build_csp_header() -> str:
+    """Build strict CSP header, extending connect-src only for configured external API origins."""
+    settings = get_settings()
+    connect_sources = ["'self'"]
+    raw_api_url = (os.getenv("OMNEA_API_BASE_URL") or settings.OMNEA_API_BASE_URL or "").strip()
+    if raw_api_url:
+        parsed = urlparse(raw_api_url)
+        if parsed.scheme in ("http", "https", "capacitor") and parsed.netloc:
+            api_origin = f"{parsed.scheme}://{parsed.netloc}"
+            if api_origin not in connect_sources:
+                connect_sources.append(api_origin)
+
+    return (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "font-src 'self'; "
+        "img-src 'self' data:; "
+        f"connect-src {' '.join(connect_sources)}; "
+        "frame-ancestors 'none';"
+    )
+
+
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     """Inject strict Content Security Policy (CSP) and anti-clickjacking headers."""
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         response = await call_next(request)
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; "
-            "script-src 'self'; "
-            "style-src 'self' 'unsafe-inline'; "
-            "font-src 'self'; "
-            "img-src 'self' data:; "
-            "connect-src 'self'; "
-            "frame-ancestors 'none';"
-        )
+        response.headers["Content-Security-Policy"] = _build_csp_header()
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        if request.url.path.startswith("/static/") and get_settings().APP_ENV != "test":
+            response.headers.setdefault("Cache-Control", "public, max-age=60")
         return response
 
 
@@ -102,6 +133,9 @@ CSRF_EXEMPT_PATHS: set[str] = {
     "/auth/refresh",
     "/auth/forgot-password",
     "/auth/reset-password",
+    "/auth/account/delete-request",
+    "/auth/account/delete-confirm",
+    "/auth/account/delete-with-credentials",
     "/auth/oidc/login",
     "/invitations/accept",
     "/api/v1/events/ticket",
@@ -138,6 +172,61 @@ class CSRFValidationMiddleware(BaseHTTPMiddleware):
                             status_code=status.HTTP_403_FORBIDDEN,
                             content={"detail": "CSRF token missing or invalid"},
                         )
+                else:
+                    # Verify CSRF token matches the backing session for JWT-backed sessions
+                    raw_jwt = None
+                    if auth_hdr.startswith("Bearer "):
+                        raw_jwt = auth_hdr.removeprefix("Bearer ").strip()
+                    elif request.cookies.get("access_token"):
+                        raw_jwt = request.cookies.get("access_token", "").strip()
+                    if raw_jwt:
+                        try:
+                            claims = decode_access_token(raw_jwt)
+                            sid = claims.get("session_id")
+                        except Exception:
+                            sid = None
+                        if sid:
+                            try:
+                                sid_str = str(sid)
+                                cached_sess = get_cached_session_info(sid_str)
+                                if cached_sess is not None:
+                                    is_revoked, _, sess_csrf = cached_sess
+                                    if is_revoked or not hmac.compare_digest(
+                                        csrf_token.strip(), sess_csrf
+                                    ):
+                                        return JSONResponse(
+                                            status_code=status.HTTP_403_FORBIDDEN,
+                                            content={"detail": "CSRF token missing or invalid"},
+                                        )
+                                else:
+                                    sid_uuid = uuid.UUID(sid_str)
+                                    async with get_async_session_factory()() as db_sess:
+                                        res = await db_sess.execute(
+                                            text(
+                                                "SELECT csrf_token, is_revoked, expires_at "
+                                                "FROM sessions WHERE id = :sid"
+                                            ),
+                                            {"sid": sid_uuid},
+                                        )
+                                        row = res.mappings().first()
+                                        if row:
+                                            cache_session_info(
+                                                sid_str,
+                                                bool(row["is_revoked"]),
+                                                row["expires_at"],
+                                                str(row["csrf_token"]),
+                                            )
+                                            if row["is_revoked"] or not hmac.compare_digest(
+                                                csrf_token.strip(), str(row["csrf_token"])
+                                            ):
+                                                return JSONResponse(
+                                                    status_code=status.HTTP_403_FORBIDDEN,
+                                                    content={
+                                                        "detail": "CSRF token missing or invalid"
+                                                    },
+                                                )
+                            except Exception:
+                                pass
         return await call_next(request)
 
 
@@ -350,7 +439,7 @@ def create_app() -> FastAPI:
             },
         )
 
-    # Support both CORS_ORIGINS and CORS_ALLOWED_ORIGINS as well as FRONTEND_URL and VERCEL_URL
+    # Strict explicit CORS allowlist: Capacitor app origins + deployed/configured web UI origins
     cors_env = (
         os.getenv("CORS_ORIGINS")
         or os.getenv("CORS_ALLOWED_ORIGINS")
@@ -358,35 +447,107 @@ def create_app() -> FastAPI:
         or ""
     )
     frontend_url = (os.getenv("FRONTEND_URL") or settings.FRONTEND_URL or "").strip()
+    api_base_url = (os.getenv("OMNEA_API_BASE_URL") or settings.OMNEA_API_BASE_URL or "").strip()
     vercel_url = os.getenv("VERCEL_URL", "").strip()
     if vercel_url and not vercel_url.startswith("http"):
         vercel_url = f"https://{vercel_url}"
+    vercel_branch_url = os.getenv("VERCEL_BRANCH_URL", "").strip()
+    if vercel_branch_url and not vercel_branch_url.startswith("http"):
+        vercel_branch_url = f"https://{vercel_branch_url}"
+    vercel_prod_url = os.getenv("VERCEL_PROJECT_PRODUCTION_URL", "").strip()
+    if vercel_prod_url and not vercel_prod_url.startswith("http"):
+        vercel_prod_url = f"https://{vercel_prod_url}"
 
-    allowed_origins = [
-        "http://localhost:3000",
-        "http://localhost:8000",
-        "http://127.0.0.1:3000",
-        "http://127.0.0.1:8000",
-    ]
-    if frontend_url and frontend_url not in allowed_origins:
-        allowed_origins.append(frontend_url)
-    if vercel_url and vercel_url not in allowed_origins:
-        allowed_origins.append(vercel_url)
+    _env_mobile_origins = os.getenv("MOBILE_ALLOWED_ORIGINS")
+    mobile_origins_env = (
+        _env_mobile_origins if _env_mobile_origins is not None else settings.MOBILE_ALLOWED_ORIGINS
+    ) or ""
+
+    is_deployed_prod = settings.APP_ENV == "production" or os.getenv("VERCEL") == "1"
+    allowed_origins: list[str] = []
+    if not is_deployed_prod:
+        allowed_origins.extend(
+            [
+                "http://localhost:3000",
+                "http://localhost:8000",
+                "http://127.0.0.1:3000",
+                "http://127.0.0.1:8000",
+            ]
+        )
+
+    for origin in mobile_origins_env.split(","):
+        clean_mobile_origin = origin.strip()
+        if clean_mobile_origin in ("capacitor://localhost", "https://localhost"):
+            if clean_mobile_origin not in allowed_origins:
+                allowed_origins.append(clean_mobile_origin)
+
+    for candidate_origin in (
+        DEFAULT_DEPLOYED_ORIGIN,
+        frontend_url,
+        api_base_url,
+        vercel_url,
+        vercel_branch_url,
+        vercel_prod_url,
+    ):
+        if candidate_origin:
+            parsed_origin = urlparse(candidate_origin)
+            if parsed_origin.scheme in ("http", "https") and parsed_origin.netloc:
+                normalized_origin = f"{parsed_origin.scheme}://{parsed_origin.netloc}"
+                if normalized_origin not in allowed_origins:
+                    allowed_origins.append(normalized_origin)
+
     if cors_env:
         for origin in cors_env.split(","):
-            clean_origin = origin.strip()
-            if clean_origin and clean_origin not in allowed_origins:
+            clean_origin = origin.strip().rstrip("/")
+            if clean_origin and clean_origin != "*" and clean_origin not in allowed_origins:
                 allowed_origins.append(clean_origin)
+
+    allowed_hosts: list[str] = []
+    for origin_or_url in (
+        DEFAULT_DEPLOYED_ORIGIN,
+        frontend_url,
+        api_base_url,
+        vercel_url,
+        vercel_branch_url,
+        vercel_prod_url,
+        *allowed_origins,
+    ):
+        parsed_host = urlparse(origin_or_url).hostname if "://" in origin_or_url else origin_or_url
+        if (
+            parsed_host
+            and parsed_host not in ("*", "localhost")
+            and parsed_host not in allowed_hosts
+        ):
+            allowed_hosts.append(parsed_host)
+
+    hosts_env = (os.getenv("ALLOWED_HOSTS") or settings.ALLOWED_HOSTS or "").strip()
+    if hosts_env:
+        for h in hosts_env.split(","):
+            clean_h = h.strip()
+            if clean_h and clean_h != "*" and clean_h not in allowed_hosts:
+                allowed_hosts.append(clean_h)
+
+    is_test_runtime = (
+        bool(os.getenv("PYTEST_CURRENT_TEST"))
+        or "pytest" in sys.modules
+        or settings.APP_ENV == "test"
+    )
+    if not is_deployed_prod or is_test_runtime:
+        for local_host in ("localhost", "127.0.0.1", "test", "testserver"):
+            if local_host not in allowed_hosts:
+                allowed_hosts.append(local_host)
+    elif "127.0.0.1" not in allowed_hosts and not os.getenv("VERCEL"):
+        allowed_hosts.extend(["127.0.0.1", "localhost"])
 
     # Middleware stack (wrapped bottom-up, executed top-down on request)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=allowed_origins,
-        allow_origin_regex=r"^https://.*\.vercel\.app$",
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
         allow_headers=["*"],
     )
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
     app.add_middleware(IdempotencyMiddleware)
     app.add_middleware(CSRFValidationMiddleware)
     app.add_middleware(RouteRegistryEnforcementMiddleware)
@@ -432,6 +593,26 @@ def create_app() -> FastAPI:
             return FileResponse(str(SWAGGER_INDEX_PATH), media_type="text/html")
         return HTMLResponse(
             "<!DOCTYPE html><html><head><title>Docs</title></head><body>Docs not found</body></html>",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    @app.get("/privacy", include_in_schema=False)
+    async def serve_privacy_policy(_request: Request) -> Response:
+        if PRIVACY_HTML_PATH.exists():
+            return FileResponse(str(PRIVACY_HTML_PATH), media_type="text/html")
+        return HTMLResponse(
+            "<!DOCTYPE html><html><head><title>Privacy Policy</title></head>"
+            "<body>Privacy policy not found</body></html>",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    @app.get("/account-deletion", include_in_schema=False)
+    async def serve_account_deletion_page(_request: Request) -> Response:
+        if ACCOUNT_DELETION_HTML_PATH.exists():
+            return FileResponse(str(ACCOUNT_DELETION_HTML_PATH), media_type="text/html")
+        return HTMLResponse(
+            "<!DOCTYPE html><html><head><title>Account Deletion</title></head>"
+            "<body>Account deletion page not found</body></html>",
             status_code=status.HTTP_404_NOT_FOUND,
         )
 

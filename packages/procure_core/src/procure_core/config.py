@@ -112,6 +112,22 @@ class Settings(BaseSettings):
     JWT_SECRET_KEY: str = Field(default="test_jwt_secret_key_change_in_production_min32bytes")
     JWT_SECRET: str | None = Field(default=None, description="Alias for JWT_SECRET_KEY")
     CORS_ORIGINS: str | None = Field(default=None, description="Comma-separated allowed origins")
+    ALLOWED_HOSTS: str | None = Field(
+        default=None,
+        description="Comma-separated allowed HTTP Host header hostnames",
+    )
+    MOBILE_ALLOWED_ORIGINS: str = Field(
+        default="capacitor://localhost,https://localhost",
+        description="Explicit Capacitor WebView app origins permitted by CORS",
+    )
+    OMNEA_API_BASE_URL: str | None = Field(
+        default=None,
+        description="Optional external API origin allowed in CSP connect-src for mobile/split builds",
+    )
+    COOKIE_CROSS_SITE: bool = Field(
+        default=False,
+        description="Issue SameSite=None; Secure cookies for cross-origin mobile WebView sessions",
+    )
     FRONTEND_URL: str | None = Field(default=None, description="Deployed frontend URL")
     JWT_ALGORITHM: str = Field(default="HS256")
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=15)
@@ -136,6 +152,10 @@ class Settings(BaseSettings):
     POSTMARK_SERVER_TOKEN: str = Field(default="")
     AWS_SES_REGION: str = Field(default="us-east-1")
     EMAIL_FROM_ADDRESS: str = Field(default="noreply@omnea.ai")
+
+    # Mobile Push Notifications (FCM HTTP v1; credentials injected via runtime env only)
+    FCM_PROJECT_ID: str = Field(default="")
+    FCM_CREDENTIALS_JSON: str = Field(default="")
 
     # SSO / OIDC Configuration
     GOOGLE_CLIENT_ID: str = Field(default="")

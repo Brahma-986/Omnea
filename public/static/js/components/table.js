@@ -5,6 +5,7 @@
  */
 
 import { escapeHtml } from '../state.js';
+import { toast } from './toast.js';
 
 export class DataTable {
   constructor(options = {}) {
@@ -304,7 +305,10 @@ export class DataTable {
   }
 
   exportCsv() {
-    if (this._filteredData.length === 0) return;
+    if (this._filteredData.length === 0) {
+      toast.info('No table rows available to export.');
+      return;
+    }
 
     const headers = this.columns.map(c => `"${c.label.replace(/"/g, '""')}"`).join(',');
     const rows = this._filteredData.map(row => {

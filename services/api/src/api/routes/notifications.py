@@ -8,17 +8,22 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy import text
+from sqlalchemy import and_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.permissions import AuthContext, require_permission
 from api.routes.events import broadcast_tenant_event
 from procure_core.db import get_async_session
 from procure_core.log_config import get_logger
+from procure_core.models.notification import (
+    DevicePushTokenModel,
+    UserNotificationPreferenceModel,
+)
+from procure_core.notifications.push import hash_push_token
 
 logger = get_logger(__name__)
 
@@ -282,11 +287,8 @@ async def update_notification_preferences(
     db: AsyncSession = Depends(get_async_session),
 ) -> dict[str, Any]:
     """Update current user's multichannel notification preferences."""
-    from sqlalchemy import and_, select
-
-    from procure_core.models.notification import UserNotificationPreferenceModel
-
-    u_uuid = uuid.UUID(auth.user_id) if isinstance(auth.user_id, str) else auth.user_id
+    await _set_tenant_rls(db, auth.tenant_id)
+    u_uuid = _resolve_user_uuid(auth.user_id)
     stmt = select(UserNotificationPreferenceModel).where(
         and_(
             UserNotificationPreferenceModel.tenant_id == auth.tenant_id,
@@ -328,3 +330,161 @@ async def update_notification_preferences(
         "channels": pref.channels,
         "event_subscriptions": pref.event_subscriptions,
     }
+
+
+def _resolve_user_uuid(raw_user_id: str) -> uuid.UUID:
+    """Parse user UUID string or derive a deterministic UUID5 for non-UUID test IDs."""
+    try:
+        return uuid.UUID(str(raw_user_id))
+    except ValueError:
+        return uuid.uuid5(uuid.NAMESPACE_DNS, str(raw_user_id))
+
+
+async def _set_tenant_rls(db: AsyncSession, tenant_id: str) -> None:
+    """Bind tenant_id into the current database transaction for PostgreSQL RLS."""
+    try:
+        await db.execute(text("SELECT set_config('app.tenant_id', :t, true)"), {"t": tenant_id})
+    except Exception:
+        pass
+
+
+class DeviceTokenRegisterRequest(BaseModel):
+    """Request body for registering a native or web push token."""
+
+    platform: Literal["android", "ios", "web"]
+    token: str = Field(min_length=16, max_length=4096)
+    device_id: str = Field(default="", max_length=128)
+
+
+class DeviceTokenSummary(BaseModel):
+    """Sanitized device registration view (raw push tokens are never returned)."""
+
+    id: str
+    platform: str
+    device_id: str
+    is_active: bool
+    last_seen_at: str
+
+
+class DeviceTokenUnregisterResponse(BaseModel):
+    """Result summary after deactivating one or more push tokens."""
+
+    status: str
+    revoked_count: int
+
+
+@router.get("/devices", response_model=list[DeviceTokenSummary])
+async def list_registered_devices(
+    auth: AuthContext = Depends(require_permission("user:read")),
+    db: AsyncSession = Depends(get_async_session),
+) -> list[DeviceTokenSummary]:
+    """List active push device registrations for the authenticated user and tenant."""
+    await _set_tenant_rls(db, auth.tenant_id)
+    u_uuid = _resolve_user_uuid(auth.user_id)
+    stmt = select(DevicePushTokenModel).where(
+        and_(
+            DevicePushTokenModel.tenant_id == auth.tenant_id,
+            DevicePushTokenModel.user_id == u_uuid,
+            DevicePushTokenModel.is_active.is_(True),
+        )
+    )
+    rows = (await db.execute(stmt)).scalars().all()
+    return [
+        DeviceTokenSummary(
+            id=str(row.id),
+            platform=row.platform,
+            device_id=row.device_id,
+            is_active=row.is_active,
+            last_seen_at=row.last_seen_at.isoformat(),
+        )
+        for row in rows
+    ]
+
+
+@router.post(
+    "/devices",
+    response_model=DeviceTokenSummary,
+    status_code=status.HTTP_201_CREATED,
+)
+async def register_push_device(
+    body: DeviceTokenRegisterRequest,
+    auth: AuthContext = Depends(require_permission("user:read")),
+    db: AsyncSession = Depends(get_async_session),
+) -> DeviceTokenSummary:
+    """Register or refresh an authenticated user's mobile push token."""
+    await _set_tenant_rls(db, auth.tenant_id)
+    u_uuid = _resolve_user_uuid(auth.user_id)
+    clean_token = body.token.strip()
+    token_hash = hash_push_token(clean_token)
+    now = datetime.now(UTC)
+
+    stmt = select(DevicePushTokenModel).where(
+        and_(
+            DevicePushTokenModel.tenant_id == auth.tenant_id,
+            DevicePushTokenModel.user_id == u_uuid,
+            DevicePushTokenModel.token_hash == token_hash,
+        )
+    )
+    existing = (await db.execute(stmt)).scalar_one_or_none()
+    if existing:
+        existing.platform = body.platform
+        existing.device_id = body.device_id.strip()
+        existing.token = clean_token
+        existing.is_active = True
+        existing.last_seen_at = now
+        record = existing
+    else:
+        record = DevicePushTokenModel(
+            tenant_id=auth.tenant_id,
+            user_id=u_uuid,
+            platform=body.platform,
+            device_id=body.device_id.strip(),
+            token_hash=token_hash,
+            token=clean_token,
+            is_active=True,
+            last_seen_at=now,
+        )
+        db.add(record)
+
+    await db.commit()
+    await db.refresh(record)
+    return DeviceTokenSummary(
+        id=str(record.id),
+        platform=record.platform,
+        device_id=record.device_id,
+        is_active=record.is_active,
+        last_seen_at=record.last_seen_at.isoformat(),
+    )
+
+
+@router.delete("/devices", response_model=DeviceTokenUnregisterResponse)
+async def unregister_push_device(
+    token: str | None = Query(default=None, min_length=16, max_length=4096),
+    device_id: str | None = Query(default=None, min_length=1, max_length=128),
+    auth: AuthContext = Depends(require_permission("user:read")),
+    db: AsyncSession = Depends(get_async_session),
+) -> DeviceTokenUnregisterResponse:
+    """Deactivate push notifications for a specific token/device or all user devices on logout."""
+    await _set_tenant_rls(db, auth.tenant_id)
+    u_uuid = _resolve_user_uuid(auth.user_id)
+
+    conditions = [
+        DevicePushTokenModel.tenant_id == auth.tenant_id,
+        DevicePushTokenModel.user_id == u_uuid,
+        DevicePushTokenModel.is_active.is_(True),
+    ]
+    if token:
+        conditions.append(DevicePushTokenModel.token_hash == hash_push_token(token))
+    elif device_id:
+        conditions.append(DevicePushTokenModel.device_id == device_id.strip())
+
+    stmt = update(DevicePushTokenModel).where(and_(*conditions)).values(is_active=False)
+    res = await db.execute(stmt)
+    await db.commit()
+    revoked_count = int(getattr(res, "rowcount", 0) or 0)
+    return DeviceTokenUnregisterResponse(status="revoked", revoked_count=revoked_count)
+
+
+def clear_user_notification_memory(tenant_id: str, user_id: str) -> None:
+    """Clear any cached in-memory notifications for a deleted user."""
+    _in_memory_notifications.pop((tenant_id, user_id), None)

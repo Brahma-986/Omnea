@@ -34,6 +34,9 @@ let liveReviewTasksCache = [];
 let currentTabController = null;
 
 export async function renderVendorView(container, subRoute = '') {
+  const routeSeq = (container._vendorRouteSeq || 0) + 1;
+  container._vendorRouteSeq = routeSeq;
+
   let initialTab = 'directory';
   if (subRoute === '/reviews' || window.location.hash.includes('/vendors/reviews')) {
     initialTab = 'reviews';
@@ -52,6 +55,7 @@ export async function renderVendorView(container, subRoute = '') {
         </p>
       </div>
       <div style="display: flex; gap: var(--space-2);">
+        <button type="button" class="btn btn-primary" id="btn-add-vendor">+ Add Vendor</button>
         <button type="button" class="btn btn-secondary" id="btn-export-vendors">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="margin-right: 4px;">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
@@ -70,6 +74,11 @@ export async function renderVendorView(container, subRoute = '') {
     <div id="vendor-tab-content"></div>
   `;
 
+  const tabsContainer = container.querySelector('#vendor-tabs-container');
+  const contentContainer = container.querySelector('#vendor-tab-content');
+  if (!tabsContainer || !contentContainer) return;
+  contentContainer.innerHTML = `<div class="skeleton" style="height: 220px; border-radius: var(--radius-md);"></div>`;
+
   // Fetch pending review count for tab badge
   let pendingTasksCount = 0;
   try {
@@ -82,8 +91,9 @@ export async function renderVendorView(container, subRoute = '') {
     liveReviewTasksCache = [];
   }
 
-  const tabsContainer = document.getElementById('vendor-tabs-container');
-  const contentContainer = document.getElementById('vendor-tab-content');
+  if (!container.isConnected || container._vendorRouteSeq !== routeSeq || !contentContainer.isConnected) {
+    return;
+  }
 
   currentTabController = createTabs({
     container: tabsContainer,
@@ -101,7 +111,14 @@ export async function renderVendorView(container, subRoute = '') {
 
   await renderTab(initialTab, contentContainer);
 
-  const exportBtn = document.getElementById('btn-export-vendors');
+  const addVendorBtn = container.querySelector('#btn-add-vendor');
+  if (addVendorBtn) {
+    addVendorBtn.addEventListener('click', () => {
+      _openCreateVendorModal(contentContainer);
+    });
+  }
+
+  const exportBtn = container.querySelector('#btn-export-vendors');
   if (exportBtn) {
     exportBtn.addEventListener('click', () => {
       _exportVendorsCsv();
@@ -109,23 +126,78 @@ export async function renderVendorView(container, subRoute = '') {
   }
 }
 
+function _openCreateVendorModal(contentContainer) {
+  const form = document.createElement('div');
+  form.innerHTML = `
+    <div class="form-group">
+      <label class="form-label form-label-required" for="new-vendor-name">Vendor Name</label>
+      <input type="text" id="new-vendor-name" class="form-input" placeholder="e.g. Datadog, Inc." required>
+    </div>
+    <div class="form-group">
+      <label class="form-label" for="new-vendor-legal-name">Legal Entity Name</label>
+      <input type="text" id="new-vendor-legal-name" class="form-input" placeholder="Optional registered legal name">
+    </div>
+    <div class="form-group">
+      <label class="form-label" for="new-vendor-region">Primary Region</label>
+      <input type="text" id="new-vendor-region" class="form-input" placeholder="e.g. US, EU">
+    </div>
+  `;
+  modal.open({
+    title: 'Register Enterprise Vendor',
+    bodyContent: form,
+    size: 'md',
+    footerButtons: [
+      { text: 'Cancel', variant: 'secondary', onClick: ({ close }) => close() },
+      {
+        text: 'Create Vendor',
+        variant: 'primary',
+        onClick: async ({ close }) => {
+          const name = form.querySelector('#new-vendor-name').value.trim();
+          const legalName = form.querySelector('#new-vendor-legal-name').value.trim();
+          const region = form.querySelector('#new-vendor-region').value.trim();
+          if (!name) {
+            toast.warning('Vendor name is required.');
+            return;
+          }
+          try {
+            await vendorApi.createVendor({
+              name,
+              legal_name: legalName || null,
+              region: region || null
+            });
+            toast.success(`Vendor '${name}' registered.`);
+            close();
+            await renderTab('directory', contentContainer);
+          } catch (err) {
+            toast.error(err.message || 'Failed to create vendor');
+          }
+        }
+      }
+    ]
+  });
+}
+
 async function renderTab(tabId, container) {
-  container.innerHTML = '';
+  if (!container || !container.isConnected) return;
+  const tabSeq = (container._tabSeq || 0) + 1;
+  container._tabSeq = tabSeq;
+  const isCurrent = () => container.isConnected && container._tabSeq === tabSeq;
+  container.innerHTML = `<div class="skeleton" style="height: 220px; border-radius: var(--radius-md);"></div>`;
   switch (tabId) {
     case 'directory':
-      await _renderDirectoryTab(container);
+      await _renderDirectoryTab(container, isCurrent);
       break;
     case 'graph':
-      await _renderGraphTab(container);
+      await _renderGraphTab(container, isCurrent);
       break;
     case 'reviews':
-      await _renderReviewQueueTab(container);
+      await _renderReviewQueueTab(container, isCurrent);
       break;
     case 'research':
-      await _renderResearchTab(container);
+      await _renderResearchTab(container, isCurrent);
       break;
     default:
-      await _renderDirectoryTab(container);
+      await _renderDirectoryTab(container, isCurrent);
       break;
   }
 }
@@ -133,7 +205,7 @@ async function renderTab(tabId, container) {
 /**
  * 1. Vendor Directory Tab (Table View)
  */
-async function _renderDirectoryTab(container) {
+async function _renderDirectoryTab(container, isCurrent = () => container.isConnected) {
   const wrapper = document.createElement('div');
   wrapper.className = 'vendor-directory-view';
 
@@ -179,6 +251,7 @@ async function _renderDirectoryTab(container) {
 
   wrapper.appendChild(toolbar);
   wrapper.appendChild(tableContainer);
+  container.innerHTML = '';
   container.appendChild(wrapper);
 
   // Fetch live vendors from backend
@@ -191,6 +264,7 @@ async function _renderDirectoryTab(container) {
   } catch (err) {
     vendors = [];
   }
+  if (!isCurrent()) return;
   liveVendorsCache = vendors;
 
   // Initialize DataTable
@@ -379,7 +453,7 @@ function _attachVendorTableActionHandlers(tableContainer) {
 /**
  * 2. Context Graph View Tab (Dynamic SVG)
  */
-async function _renderGraphTab(container) {
+async function _renderGraphTab(container, isCurrent = () => container.isConnected) {
   const wrapper = document.createElement('div');
   wrapper.className = 'vendor-graph-view';
 
@@ -393,6 +467,7 @@ async function _renderGraphTab(container) {
   } catch (err) {
     graphData = { nodes: [], edges: [] };
   }
+  if (!isCurrent()) return;
 
   wrapper.innerHTML = `
     <div class="card" style="margin-bottom: var(--space-4); padding: var(--space-4); background: var(--bg-surface); border: 1px solid var(--border-default);">
@@ -423,6 +498,7 @@ async function _renderGraphTab(container) {
     </div>
   `;
 
+  container.innerHTML = '';
   container.appendChild(wrapper);
 
   const switchTableBtn = wrapper.querySelector('#btn-switch-to-table');
@@ -514,7 +590,7 @@ function _generateDynamicGraphSvg(graph) {
 /**
  * 3. Human-in-the-Loop Review Queue Tab
  */
-async function _renderReviewQueueTab(container) {
+async function _renderReviewQueueTab(container, isCurrent = () => container.isConnected) {
   const wrapper = document.createElement('div');
   wrapper.className = 'review-queue-view';
   wrapper.id = 'review-tasks-container';
@@ -528,6 +604,7 @@ async function _renderReviewQueueTab(container) {
   } catch (err) {
     tasks = [];
   }
+  if (!isCurrent()) return;
   liveReviewTasksCache = tasks;
 
   const pendingTasks = tasks.filter(t => t.status === 'pending');
@@ -610,6 +687,7 @@ async function _renderReviewQueueTab(container) {
     `}
   `;
 
+  container.innerHTML = '';
   container.appendChild(wrapper);
 
   // Approve Merge Button Handlers
@@ -807,7 +885,7 @@ function _renderSubsidiariesList(subs = []) {
 /**
  * 5. Vendor AI Research Tab
  */
-async function _renderResearchTab(container) {
+async function _renderResearchTab(container, isCurrent = () => container.isConnected) {
   const wrapper = document.createElement('div');
   wrapper.className = 'vendor-research-view';
 
@@ -815,12 +893,13 @@ async function _renderResearchTab(container) {
   let isLlmConnected = true;
   try {
     const res = await requestsApi.getLlmStatus();
-    if (res && res.is_connected === false) {
+    if (!res || res.connected === false || res.is_connected === false) {
       isLlmConnected = false;
     }
   } catch (err) {
     isLlmConnected = false;
   }
+  if (!isCurrent()) return;
 
   // Ensure live vendors cache is populated
   if (liveVendorsCache.length === 0) {
@@ -831,6 +910,7 @@ async function _renderResearchTab(container) {
       // Ignored
     }
   }
+  if (!isCurrent()) return;
 
   wrapper.innerHTML = `
     <div style="margin-bottom: var(--space-4);">
@@ -884,6 +964,7 @@ async function _renderResearchTab(container) {
     </div>
   `;
 
+  container.innerHTML = '';
   container.appendChild(wrapper);
 
   const triggerBtn = wrapper.querySelector('#btn-trigger-research');

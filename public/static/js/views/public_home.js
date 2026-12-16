@@ -306,6 +306,8 @@ export function renderPublicHome(container) {
           &copy; 2026 Omnea Inc. All rights reserved. Strict WCAG AA & SOC2 Type II Certified.
         </div>
         <ul class="footer-links">
+          <li><a href="/privacy" class="public-link">Privacy Policy</a></li>
+          <li><a href="/account-deletion" class="public-link">Account Deletion</a></li>
           <li><a href="/docs" target="_blank" class="public-link">Documentation</a></li>
           <li><a href="#/login" class="public-link">Sign In</a></li>
           <li><a href="#/signup" class="public-link">Create Tenant</a></li>

@@ -190,6 +190,7 @@ class AuditChainResponse(BaseModel):
     total_entries: int
     tampered_sequence: int | None
     verification_status: str
+    entries: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class OutboxHealthResponse(BaseModel):
@@ -372,12 +373,40 @@ async def get_audit_chain_verification(
 ) -> AuditChainResponse:
     """Verify cryptographic audit hash chain integrity."""
     result = await AuditHashChainManager.verify_chain(db, auth.tenant_id)
+    chain_entries: list[dict[str, Any]] = []
+    if result.total_entries > 0:
+        rows_res = await db.execute(
+            text(
+                """
+                SELECT sequence_number, record_type, record_id, actor_id,
+                       action, entry_hash, created_at
+                FROM audit_hash_chain
+                WHERE tenant_id = :tenant_id
+                ORDER BY sequence_number DESC
+                LIMIT 200;
+                """
+            ),
+            {"tenant_id": auth.tenant_id},
+        )
+        chain_entries = [
+            {
+                "sequence_number": int(r["sequence_number"]),
+                "record_type": r["record_type"],
+                "record_id": r["record_id"],
+                "actor_id": r["actor_id"],
+                "action": r["action"],
+                "entry_hash": r["entry_hash"],
+                "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+            }
+            for r in rows_res.mappings()
+        ]
     return AuditChainResponse(
         tenant_id=auth.tenant_id,
         is_valid=result.is_valid,
         total_entries=result.total_entries,
         tampered_sequence=result.tampered_sequence,
         verification_status="verified" if result.is_valid else "tampered",
+        entries=chain_entries,
     )
 
 

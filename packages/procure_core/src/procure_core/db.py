@@ -59,9 +59,16 @@ def get_async_engine(settings: Settings | None = None) -> AsyncEngine:
                 echo=(cfg.APP_ENV == "development" and cfg.LOG_LEVEL == "DEBUG"),
             )
         else:
+            is_pgbouncer = (
+                "pooler.supabase.com" in db_url_str
+                or ":6543" in db_url_str
+                or "pgbouncer" in db_url_str.lower()
+            )
             _engine = create_async_engine(
                 cfg.async_database_url,
                 pool_pre_ping=True,
+                pool_recycle=45 if is_pgbouncer else 300,
+                pool_timeout=15,
                 pool_size=10,
                 max_overflow=20,
                 connect_args=connect_args,

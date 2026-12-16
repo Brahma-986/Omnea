@@ -24,6 +24,7 @@ import { renderVendorView } from './views/vendor_views.js';
 import { renderFinanceView } from './views/finance_views.js';
 import { renderLegalView } from './views/legal_views.js';
 import { renderSecurityView } from './views/security_views.js';
+import { renderPrivacyView, renderAccountDeletionView } from './views/account_views.js';
 
 // Role permission mapping for app routes
 const ROUTE_ROLE_PERMISSIONS = [
@@ -42,6 +43,7 @@ class Router {
   constructor() {
     this.currentPath = '';
     this.onRouteChanged = null;
+    this._lastRouteKey = null;
   }
 
   init(onRouteChangedCallback) {
@@ -50,7 +52,7 @@ class Router {
     window.addEventListener('hashchange', () => this.handleRoute());
     window.addEventListener('popstate', () => this.handleRoute());
 
-    this.handleRoute();
+    this.handleRoute({ force: true });
   }
 
   getPath() {
@@ -79,11 +81,11 @@ class Router {
     if (window.location.hash !== `#${path}`) {
       window.location.hash = `#${path}`;
     } else {
-      this.handleRoute();
+      this.handleRoute({ force: true });
     }
   }
 
-  handleRoute() {
+  handleRoute({ force = false } = {}) {
     const rawPath = this.getPath();
     const cleanPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
     this.currentPath = cleanPath;
@@ -111,11 +113,23 @@ class Router {
       }
     }
 
-    // Redirect authenticated users away from public auth pages to /app
-    if (isAuth && ['/login', '/signup', '/forgot-password'].includes(cleanPath)) {
+    // Redirect authenticated users away from public auth pages (and native Capacitor '/') to /app
+    const isNativeCapacitor = Boolean(window.Capacitor?.isNativePlatform?.());
+    if (
+      isAuth &&
+      (['/login', '/signup', '/forgot-password'].includes(cleanPath) ||
+        (cleanPath === '/' && isNativeCapacitor))
+    ) {
       this.navigate('/app');
       return;
     }
+
+    // Deduplicate Chromium's simultaneous popstate + hashchange firing on hash transitions
+    const routeKey = `${cleanPath}|${JSON.stringify(params)}|${isAuth ? state.getActiveRole() : 'anon'}`;
+    if (!force && routeKey === this._lastRouteKey) {
+      return;
+    }
+    this._lastRouteKey = routeKey;
 
     if (typeof this.onRouteChanged === 'function') {
       this.onRouteChanged(cleanPath, params);
@@ -126,6 +140,10 @@ class Router {
     container.innerHTML = '';
 
     if (cleanPath === '/' || cleanPath === '') {
+      if (!state.isAuthenticated() && window.Capacitor?.isNativePlatform?.()) {
+        renderLogin(container);
+        return;
+      }
       renderPublicHome(container);
       return;
     }
@@ -152,6 +170,16 @@ class Router {
 
     if (cleanPath === '/accept-invite') {
       renderAcceptInvite(container, params);
+      return;
+    }
+
+    if (cleanPath === '/privacy' || cleanPath === '/app/privacy') {
+      renderPrivacyView(container);
+      return;
+    }
+
+    if (cleanPath === '/account-deletion' || cleanPath === '/app/account-deletion') {
+      renderAccountDeletionView(container, params);
       return;
     }
 
@@ -199,7 +227,14 @@ class Router {
 
     // Stage 5 Primary Views & Routes
     if (cleanPath.startsWith('/app/security')) {
-      renderSecurityView(container, 'documents');
+      const subRoute = cleanPath.replace('/app/security', '') || '/';
+      let tab = 'documents';
+      if (subRoute === '/reviews' || subRoute === '/risk-register') {
+        tab = 'risk-register';
+      } else if (subRoute === '/compliance' || subRoute === '/tprm' || subRoute === '/findings') {
+        tab = 'findings';
+      }
+      renderSecurityView(container, tab);
       return;
     }
 

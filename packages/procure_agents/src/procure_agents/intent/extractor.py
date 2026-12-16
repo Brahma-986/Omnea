@@ -1,5 +1,6 @@
 """Structured entity extractor enforcing verbatim quote verification and spend parsing."""
 
+import re
 from pathlib import Path
 
 from procure_agents.llm.client import LLMClientProtocol, ResilientLLMClient
@@ -72,6 +73,55 @@ def compute_missing_fields(
     return missing
 
 
+def _backfill_verbatim_fields(fields: ExtractedIntentFields, text: str) -> ExtractedIntentFields:
+    """Deterministically backfill obvious verbatim fields missed by stochastic LLM tool calls."""
+    updated = fields.model_copy()
+    evidence = dict(updated.evidence)
+
+    if not updated.vendor_name and updated.candidate_vendors:
+        cand = updated.candidate_vendors[0].strip()
+        if cand and cand.lower() in text.lower():
+            updated.vendor_name = cand
+            evidence.setdefault("vendor_name", cand)
+
+    if not updated.raw_amount_str:
+        amt_match = re.search(
+            r"[$€£¥₹]\s*\d[\d,]*(?:\.\d+)?(?:\s*[kKmM])?|\d[\d,]*(?:\.\d+)?(?:\s*[kKmM])?(?=\s*(?:USD|EUR|GBP|CAD|AUD|SGD|CHF|INR|JPY|KRW|per\s+(?:year|annum|month)|/\s*(?:yr|year|mo|month)|annually|monthly)\b)",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if amt_match:
+            matched_amt = amt_match.group(0).strip()
+            updated.raw_amount_str = matched_amt
+            evidence.setdefault("raw_amount_str", matched_amt)
+
+    if not updated.raw_currency_str:
+        curr_match = re.search(
+            r"\b(USD|EUR|GBP|CAD|AUD|SGD|CHF|INR|JPY|KRW)\b|([$€£¥₹])",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if curr_match:
+            matched_curr = (curr_match.group(1) or curr_match.group(2) or "").strip()
+            if matched_curr:
+                updated.raw_currency_str = matched_curr
+                evidence.setdefault("raw_currency_str", matched_curr)
+
+    if not updated.raw_billing_period_str:
+        period_match = re.search(
+            r"\b(per\s+year|per\s+annum|annually|annual|yearly|per\s+month|monthly)\b|/\s*(yr|year|mo|month)\b",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if period_match:
+            matched_per = period_match.group(0).strip()
+            updated.raw_billing_period_str = matched_per
+            evidence.setdefault("raw_billing_period_str", matched_per)
+
+    updated.evidence = evidence
+    return updated
+
+
 class IntakeExtractor:
     """Extracts procurement intent fields, validates verbatim evidence, and computes spend."""
 
@@ -95,6 +145,8 @@ class IntakeExtractor:
             response_model=ExtractedIntentFields,
             temperature=0.0,
         )
+
+        raw_fields = _backfill_verbatim_fields(raw_fields, text)
 
         # 1. Deterministic evidence quote verification
         verified_fields, verified_evidence = verify_evidence_quotes(raw_fields, text)

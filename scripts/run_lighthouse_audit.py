@@ -57,7 +57,7 @@ def main() -> int:
     ready = False
     for _ in range(30):
         try:
-            with urllib.request.urlopen(f"{BASE_URL}/health", timeout=1.0) as res:
+            with urllib.request.urlopen(f"{BASE_URL}/", timeout=2.0) as res:
                 if res.status == 200:
                     ready = True
                     break
@@ -74,14 +74,15 @@ def main() -> int:
     if report_file.exists():
         report_file.unlink()
 
-    print(f"Running Lighthouse accessibility audit on {BASE_URL}...")
+    print(f"Running Lighthouse mobile accessibility audit on {BASE_URL}...")
     cmd = [
         "npx.cmd" if sys.platform == "win32" else "npx",
         "lighthouse",
         f"{BASE_URL}/",
         "--only-categories=accessibility",
+        "--form-factor=mobile",
         "--output=json",
-        "--chrome-flags=--headless",
+        "--chrome-flags=--headless --no-sandbox",
         f"--output-path={report_file}",
     ]
 
@@ -100,7 +101,7 @@ def main() -> int:
 
         score = data["categories"]["accessibility"]["score"] * 100
         print("\n=======================================================")
-        print(f"  LIGHTHOUSE ACCESSIBILITY SCORE: {score:.0f} / 100")
+        print(f"  LIGHTHOUSE MOBILE ACCESSIBILITY SCORE: {score:.0f} / 100")
         print("=======================================================\n")
 
         audits = data.get("audits", {})

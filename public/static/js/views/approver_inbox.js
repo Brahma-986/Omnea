@@ -8,10 +8,11 @@
  */
 
 import { state, escapeHtml } from '../state.js';
-import { approvalsApi, requestsApi } from '../api.js';
+import { approvalsApi, requestsApi, loadOfflineDisplayCache, renderConnectionErrorCard } from '../api.js';
 import { modal } from '../components/modal.js';
 import { toast } from '../components/toast.js';
 import { DataTable } from '../components/table.js';
+import { nativeBridge } from '../native_bridge.js';
 
 let activeSseUnsubscribe = null;
 
@@ -52,7 +53,7 @@ export async function renderApproverInbox(container) {
     </div>
 
     <!-- Live Status Banner -->
-    <div style="display: flex; align-items: center; gap: var(--space-2); margin-bottom: var(--space-4); font-size: var(--text-xs); color: var(--text-muted);">
+    <div id="approvals-banner-container" style="display: flex; align-items: center; gap: var(--space-2); margin-bottom: var(--space-4); font-size: var(--text-xs); color: var(--text-muted);">
       <span class="badge-dot" style="background-color: var(--success); width: 8px; height: 8px;"></span>
       <span>Live approver queue connected to tenant stream</span>
     </div>
@@ -66,23 +67,52 @@ export async function renderApproverInbox(container) {
   const tableContainer = container.querySelector('#approvals-table-container');
   const refreshBtn = container.querySelector('#refresh-inbox-btn');
   const delegationBtn = container.querySelector('#open-delegation-btn');
+  const bannerEl = container.querySelector('#approvals-banner-container');
 
   let dataTable = null;
 
   async function loadPendingApprovals(showToast = false) {
+    let isOffline = false;
     try {
       let pendingData = null;
-      try {
-        pendingData = await approvalsApi.getPending();
-      } catch (err) {
-        // Fallback: check dashboard requests awaiting review
-        try {
-          const { api } = await import('../api.js');
-          const dash = await api.get('/api/v1/dashboard/requests?status=awaiting_human');
-          pendingData = (dash.items || dash || []).filter(r => r.status === 'awaiting_human' || r.status === 'in_review');
-        } catch {
-          throw err;
+      const networkOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+      if (networkOffline) {
+        const cached = loadOfflineDisplayCache('approvals_pending');
+        if (cached) {
+          pendingData = cached;
+          isOffline = true;
         }
+      }
+      if (!isOffline) {
+        try {
+          pendingData = await approvalsApi.getPending();
+        } catch (err) {
+          const cached = loadOfflineDisplayCache('approvals_pending');
+          if (cached) {
+            pendingData = cached;
+            isOffline = true;
+          } else {
+            // Fallback: check dashboard requests awaiting review
+            try {
+              const { api } = await import('../api.js');
+              const dash = await api.get('/api/v1/dashboard/requests?status=awaiting_human');
+              pendingData = (dash.items || dash || []).filter(r => r.status === 'awaiting_human' || r.status === 'in_review');
+            } catch {
+              throw err;
+            }
+          }
+        }
+      }
+
+      if (bannerEl) {
+        if (isOffline) {
+          bannerEl.innerHTML = `<div class="banner banner-warning" style="width: 100%;"><span class="icon">⚠️</span> Offline read-only mode: displaying cached pending approvals. Decisions and delegation changes are disabled until connection returns.</div>`;
+        } else {
+          bannerEl.innerHTML = `<span class="badge-dot" style="background-color: var(--success); width: 8px; height: 8px;"></span><span>Live approver queue connected to tenant stream</span>`;
+        }
+      }
+      if (delegationBtn) {
+        delegationBtn.disabled = isOffline;
       }
 
       const items = Array.isArray(pendingData)
@@ -106,20 +136,27 @@ export async function renderApproverInbox(container) {
       // Normalized Approvals Row Data
       const normalizedRows = items.map((item, index) => {
         const payload = item.payload || {};
-        const id = String(item.id || item.request_id || `req-${index + 1}`);
+        const requestId = String(item.request_id || item.id || `req-${index + 1}`);
+        const stepId = String(item.step_id || item.id || requestId);
         const vendor = item.vendor_name || payload.vendor_name || payload.vendor || 'Unknown Vendor';
-        const amountRaw = item.amount !== undefined ? item.amount : (payload.estimated_spend || payload.raw_amount_str || payload.amount || 25000);
-        const amount = Number(amountRaw).toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+        const rawSpend =
+          item.estimated_spend !== undefined && item.estimated_spend !== null
+            ? item.estimated_spend
+            : item.amount !== undefined && item.amount !== null
+            ? item.amount
+            : (payload.estimated_spend ?? payload.raw_amount_str ?? payload.amount ?? 0);
+        const amountRaw = Number(rawSpend) || 0;
+        const amount = amountRaw.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 });
         const currency = item.currency || payload.currency || 'USD';
         const requester = item.requester_id || payload.requester_id || 'requester@omnea.ai';
         const step = item.step_name || item.step_type || 'Executive Sign-off';
 
         // SLA Calculation: T1 (< 24h), T2 (24-48h escalated), T3 (> 48h expired)
-        const slaStatus = item.sla_status || (index === 0 ? 'T1' : index === 1 ? 'T2' : 'T1');
+        const slaStatus = item.sla_status || 'T1';
 
         return {
-          id,
-          step_id: item.step_id || id,
+          id: requestId,
+          step_id: stepId,
           vendor,
           amount: `$${amount} ${currency}`,
           amountRaw,
@@ -191,7 +228,7 @@ export async function renderApproverInbox(container) {
               label: 'Decision',
               sortable: false,
               render: (_, row) => `
-                <button type="button" class="btn btn-primary btn-sm btn-review-decide" data-req-id="${escapeHtml(row.id)}">
+                <button type="button" class="btn btn-primary btn-sm btn-review-decide" data-step-id="${escapeHtml(row.step_id)}" data-req-id="${escapeHtml(row.id)}" ${isOffline ? 'disabled aria-disabled="true"' : ''}>
                   Review & Decide
                 </button>
               `
@@ -204,8 +241,15 @@ export async function renderApproverInbox(container) {
         tableContainer.addEventListener('click', (e) => {
           const btn = e.target.closest('.btn-review-decide');
           if (btn) {
+            if (btn.disabled || state.getConnectionStatus().offline) {
+              toast.warning('Offline read-only mode: approval decisions require connectivity.');
+              return;
+            }
+            const stepId = btn.getAttribute('data-step-id');
             const reqId = btn.getAttribute('data-req-id');
-            const targetRow = normalizedRows.find(r => r.id === reqId);
+            const targetRow =
+              normalizedRows.find(r => r.step_id === stepId) ||
+              normalizedRows.find(r => r.id === reqId);
             if (targetRow) {
               _openReviewAndDecideModal(targetRow, () => loadPendingApprovals(false));
             }
@@ -218,14 +262,7 @@ export async function renderApproverInbox(container) {
       if (showToast) toast.info('Approver inbox refreshed.');
     } catch (err) {
       console.error('Failed to load pending approvals:', err);
-      tableContainer.innerHTML = `
-        <div class="empty-state">
-          <h3 class="empty-state-title">Unable to Load Pending Approvals</h3>
-          <p class="empty-state-desc">${escapeHtml(err.message || 'Error communicating with approvals engine.')}</p>
-          <button type="button" class="btn btn-primary" id="retry-inbox-btn">Retry</button>
-        </div>
-      `;
-      tableContainer.querySelector('#retry-inbox-btn')?.addEventListener('click', () => loadPendingApprovals(true));
+      renderConnectionErrorCard(tableContainer, err, () => loadPendingApprovals(true));
     }
   }
 
@@ -241,6 +278,7 @@ export async function renderApproverInbox(container) {
   // Hook to SSE stream
   activeSseUnsubscribe = state.subscribeToTenantStream((event) => {
     if (
+      event.event === 'connectivity_restored' ||
       event.event === 'approval_request' ||
       event.event === 'approval.decided' ||
       event.event === 'request.created' ||
@@ -278,8 +316,14 @@ function _openReviewAndDecideModal(row, onDecisionSuccess) {
     : `omnea-decide-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 
   // Cited evidence quotes strictly from backend data
-  const citations = item.citations || item.cited_evidence || payload.citations || [
-    { fact: `Annual spend allocation for ${row.vendor} verified against policy v1.0`, quote: row.amount, verified: true }
+  const agentVerdict = item.agent_verdict || {};
+  const rawCitations = item.citations || item.cited_evidence || agentVerdict.cited_evidence || payload.citations || [];
+  const citations = rawCitations.length > 0 ? rawCitations : [
+    {
+      fact: `Pending ${row.step} step for ${row.vendor} (${row.amount})`,
+      quote: null,
+      verified: false
+    }
   ];
 
   const bodyEl = document.createElement('div');
@@ -463,6 +507,17 @@ function _openReviewAndDecideModal(row, onDecisionSuccess) {
     if (isSelfApproval) {
       toast.error('Self-approval is forbidden and has been audited.');
       return;
+    }
+
+    // Step-up biometric verification on native mobile when opted in
+    if ((action === 'approve' || action === 'reject') && nativeBridge.isBiometricEnabled()) {
+      const bio = await nativeBridge.verifyBiometricIdentity(
+        `Confirm procurement ${action} decision for Request #${row.id.slice(0, 8)}`
+      );
+      if (!bio.ok) {
+        toast.warning(bio.error || 'Biometric verification required before signing off.');
+        return;
+      }
     }
 
     try {

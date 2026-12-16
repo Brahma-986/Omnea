@@ -113,13 +113,7 @@ class ResilientLLMClient:
             attempts += 1
             call_start = time.perf_counter()
             try:
-                effective_temp = temperature
-                if effective_temp == 0.0 and (
-                    "gemini-3" in self.model or "gemini-2.5" in self.model
-                ):
-                    effective_temp = 1.0
-
-                # Execute LiteLLM completion
+                # Execute LiteLLM completion (omit deprecated temperature on Gemini 3+)
                 kwargs: dict[str, Any] = {
                     "model": self.model,
                     "messages": messages,
@@ -130,8 +124,12 @@ class ResilientLLMClient:
                     },
                     "max_tokens": self.max_tokens,
                     "timeout": self.timeout,
-                    "temperature": effective_temp,
                 }
+                if "gemini-3" not in self.model:
+                    effective_temp = (
+                        1.0 if (temperature == 0.0 and "gemini-2.5" in self.model) else temperature
+                    )
+                    kwargs["temperature"] = effective_temp
                 if self.settings.effective_llm_api_key:
                     kwargs["api_key"] = self.settings.effective_llm_api_key
                 if self.settings.LLM_API_BASE:
@@ -245,17 +243,17 @@ class ResilientLLMClient:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
 
-        effective_temp = temperature
-        if effective_temp == 0.0 and ("gemini-3" in self.model or "gemini-2.5" in self.model):
-            effective_temp = 1.0
-
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "max_tokens": max_tokens or self.max_tokens,
             "timeout": self.timeout,
-            "temperature": effective_temp,
         }
+        if "gemini-3" not in self.model:
+            effective_temp = (
+                1.0 if (temperature == 0.0 and "gemini-2.5" in self.model) else temperature
+            )
+            kwargs["temperature"] = effective_temp
         if self.settings.effective_llm_api_key:
             kwargs["api_key"] = self.settings.effective_llm_api_key
         if self.settings.LLM_API_BASE:

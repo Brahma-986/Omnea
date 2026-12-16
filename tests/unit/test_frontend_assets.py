@@ -16,6 +16,7 @@ EXPECTED_FILES = [
     "css/tokens.css",
     "css/components.css",
     "css/app.css",
+    "js/config.js",
     "js/api.js",
     "js/state.js",
     "js/router.js",

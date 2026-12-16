@@ -4,8 +4,119 @@
  * Bearer token auth headers, tenant boundary tagging, and fail-closed error handling.
  */
 
-import { state } from './state.js';
+import { state, escapeHtml, isJwtStaleOrExpired, getConfiguredHostName } from './state.js';
 import { toast } from './components/toast.js';
+import { APP_CONFIG } from './config.js';
+
+const CONNECTION_ERROR_LABELS = {
+  offline: 'Offline (No Network)',
+  dns: 'DNS Resolution Failed',
+  tls: 'TLS Certificate Error',
+  timeout: 'Connection Timed Out',
+  server_error: 'Server Error'
+};
+
+export function classifyConnectionError(err, statusCode = null) {
+  const msg = String(err?.message || '').toLowerCase();
+  const name = String(err?.name || '');
+  if (statusCode !== null && statusCode !== undefined) {
+    if (statusCode === 504 || statusCode === 408) return 'timeout';
+    if (statusCode >= 500 || statusCode === 302) return 'server_error';
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return 'offline';
+  }
+  if (name === 'AbortError' || msg.includes('timeout') || msg.includes('timed out') || msg.includes('aborted')) {
+    return 'timeout';
+  }
+  if (msg.includes('tls') || msg.includes('ssl') || msg.includes('cert') || msg.includes('handshake')) {
+    return 'tls';
+  }
+  if (msg.includes('dns') || msg.includes('enotfound') || msg.includes('name_not_resolved') || msg.includes('name resolution')) {
+    return 'dns';
+  }
+  if (msg.includes('internet_disconnected') || msg.includes('offline') || msg.includes('network changed')) {
+    return 'offline';
+  }
+  return 'server_error';
+}
+
+export function getConnectionErrorLabel(errorType) {
+  return CONNECTION_ERROR_LABELS[errorType] || CONNECTION_ERROR_LABELS.server_error;
+}
+
+export function renderConnectionErrorCard(container, err, onRetry) {
+  if (!container) return;
+  const errorType = err?.errorType || classifyConnectionError(err, err?.status ?? null);
+  const host = err?.configuredHost || getConfiguredHostName();
+  const label = getConnectionErrorLabel(errorType);
+  const titleText = 'Server Connection Unavailable';
+  const hintText =
+    errorType === 'offline'
+      ? 'Your device appears offline. Automatic retry with backoff is active and cached read-only views remain available when synced.'
+      : errorType === 'tls'
+      ? 'Secure TLS verification failed for this host. Check device clock and trusted server certificate.'
+      : errorType === 'dns'
+      ? 'Could not resolve the configured API hostname. Check DNS or Wi-Fi connectivity.'
+      : errorType === 'timeout'
+      ? 'The server did not respond in time. Automatic retry with backoff will run shortly.'
+      : 'The backend service returned an unexpected server or gateway response.';
+
+  container.innerHTML = `
+    <div class="connection-error-card" role="alert" data-error-type="${escapeHtml(errorType)}">
+      <svg class="empty-state-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="40" height="40">
+        <circle cx="12" cy="12" r="10"></circle>
+        <line x1="12" y1="8" x2="12" y2="12"></line>
+        <line x1="12" y1="16" x2="12.01" y2="16"></line>
+      </svg>
+      <h3 class="empty-state-title">${escapeHtml(titleText)}</h3>
+      <div class="connection-error-meta">
+        <span class="connection-meta-pill">Host: ${escapeHtml(host)}</span>
+        <span class="connection-meta-pill">Error: ${escapeHtml(label)}</span>
+      </div>
+      <p class="empty-state-desc" style="margin: 0;">${escapeHtml(hintText)}</p>
+      <button type="button" class="btn btn-primary" id="connection-retry-btn" style="min-height: 44px; min-width: 120px;">
+        Retry
+      </button>
+    </div>
+  `;
+  container.querySelector('#connection-retry-btn')?.addEventListener('click', async () => {
+    await state.probeBackendConnectivity();
+    if (typeof onRetry === 'function') {
+      onRetry();
+    }
+  });
+}
+
+function _readCacheStorageKey(cacheKey) {
+  const tenantId = state.getTenantId() || 'default';
+  const userId = state.getUser()?.userId || state.getUser()?.email || 'anon';
+  return `omnea_offline_cache:${tenantId}:${userId}:${cacheKey}`;
+}
+
+export function saveOfflineDisplayCache(cacheKey, value) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(_readCacheStorageKey(cacheKey), JSON.stringify({
+      savedAt: new Date().toISOString(),
+      data: value
+    }));
+  } catch {
+    // Ignore quota errors on display cache
+  }
+}
+
+export function loadOfflineDisplayCache(cacheKey) {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(_readCacheStorageKey(cacheKey));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed?.data ?? null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Shared Query Cache with in-flight deduplication and TTL-based caching.
@@ -72,13 +183,92 @@ export class QueryCache {
 export const queryCache = new QueryCache();
 
 class ApiClient {
-  constructor(baseUrl = '') {
+  constructor(baseUrl = APP_CONFIG.API_BASE_URL || '') {
     this.baseUrl = baseUrl;
+    this._refreshPromise = null;
+  }
+
+  _clientHeaders() {
+    if (window.Capacitor) return { 'X-Omnea-Client': 'capacitor' };
+    if (window.procureDesktop) return { 'X-Omnea-Client': 'desktop' };
+    return {};
+  }
+
+  async _performSilentRefresh() {
+    if (this._refreshPromise) {
+      return this._refreshPromise;
+    }
+    this._refreshPromise = (async () => {
+      try {
+        const st = state.getState();
+        const refreshPayload = st.refreshToken ? { refresh_token: st.refreshToken } : {};
+        const refreshResp = await fetch(`${this.baseUrl}/auth/refresh`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json', ...this._clientHeaders() },
+          body: JSON.stringify(refreshPayload)
+        });
+        if (refreshResp.status === 401 || refreshResp.status === 403) {
+          return { ok: false, authRejected: true };
+        }
+        if (!refreshResp.ok) {
+          return { ok: false, authRejected: false, errorType: classifyConnectionError(null, refreshResp.status) };
+        }
+        const refData = await refreshResp.json();
+        if (refData && refData.access_token) {
+          state.setSession(
+            refData.access_token,
+            refData.csrf_token || state.getCsrfToken() || '',
+            state.getUser(),
+            refData.tenant_id || state.getTenantId() || 'default',
+            refData.roles || state.getRoles(),
+            refData.refresh_token || st.refreshToken || ''
+          );
+          state.clearConnectionIssue();
+          return { ok: true, authRejected: false };
+        }
+        return { ok: false, authRejected: true };
+      } catch (err) {
+        return { ok: false, authRejected: false, errorType: classifyConnectionError(err) };
+      } finally {
+        this._refreshPromise = null;
+      }
+    })();
+    return this._refreshPromise;
   }
 
   async request(endpoint, options = {}) {
     const url = `${this.baseUrl}${endpoint}`;
     const headers = new Headers(options.headers || {});
+    const isAuthLifecycleRoute =
+      endpoint.startsWith('/auth/login') ||
+      endpoint.startsWith('/auth/signup') ||
+      endpoint.startsWith('/auth/refresh');
+
+    // Proactively refresh expired/stale JWTs before sending any authenticated API request
+    let token = state.getToken();
+    if (token && !isAuthLifecycleRoute && !options._retriedAfterRefresh && isJwtStaleOrExpired(token)) {
+      const refResult = await this._performSilentRefresh();
+      if (!refResult.ok) {
+        if (refResult.authRejected) {
+          const currentPath = window.location.hash.slice(1) || window.location.pathname;
+          if (!currentPath.startsWith('/login') && !currentPath.startsWith('/signup')) {
+            state.clearSession();
+            toast.warning('Session expired or unauthorized. Please sign in again.');
+            window.location.hash = '#/login';
+          }
+          const err = new Error('Unauthorized');
+          err.status = 401;
+          throw err;
+        }
+        const netErr = new Error(`Connection unavailable (${getConnectionErrorLabel(refResult.errorType || 'offline')})`);
+        netErr.errorType = refResult.errorType || 'offline';
+        netErr.configuredHost = getConfiguredHostName();
+        state.setConnectionIssue(netErr.errorType);
+        throw netErr;
+      }
+      token = state.getToken();
+    }
 
     // Set JSON Content-Type if payload is present and not multipart
     if (options.body && !(options.body instanceof FormData)) {
@@ -88,7 +278,6 @@ class ApiClient {
     }
 
     // Inject Bearer token
-    const token = state.getToken();
     if (token && !headers.has('Authorization')) {
       headers.set('Authorization', `Bearer ${token}`);
     }
@@ -108,33 +297,79 @@ class ApiClient {
       }
     }
 
+    const timeoutMs = options.timeoutMs || 25000;
+    const abortCtrl = typeof AbortController !== 'undefined' && !options.signal ? new AbortController() : null;
+    const timerId = abortCtrl ? setTimeout(() => abortCtrl.abort(), timeoutMs) : null;
     const config = {
+      credentials: options.credentials || 'include',
       ...options,
       method,
-      headers
+      headers,
+      ...(abortCtrl ? { signal: abortCtrl.signal } : {})
     };
 
     let response;
     try {
       response = await fetch(url, config);
     } catch (networkError) {
-      // Check if network is offline or fetch throws TypeError: Failed to fetch or server unreachable
-      if (endpoint.startsWith('/api/v1/requests') && method === 'GET' && window.procureDesktop?.getOfflineRequests) {
-        try {
-          const cached = await window.procureDesktop.getOfflineRequests();
-          if (cached) {
-            return { items: cached, isOffline: true, cached: true };
+      if (timerId) clearTimeout(timerId);
+      const errType = classifyConnectionError(networkError, null);
+      const host = getConfiguredHostName();
+      state.setConnectionIssue(errType);
+
+      if (method === 'GET' && endpoint.startsWith('/api/v1/requests')) {
+        if (window.procureDesktop?.getOfflineRequests) {
+          try {
+            const cached = await window.procureDesktop.getOfflineRequests();
+            if (cached) {
+              return { items: cached, isOffline: true, cached: true, errorType: errType, configuredHost: host };
+            }
+          } catch (cacheErr) {
+            console.warn('Desktop getOfflineRequests error in api client:', cacheErr);
           }
-        } catch (cacheErr) {
-          console.warn('Desktop getOfflineRequests error in api client:', cacheErr);
+        }
+        const mobileCached = loadOfflineDisplayCache(endpoint === '/api/v1/requests' ? 'requests_list' : `req_${endpoint.split('/').pop()}`);
+        if (mobileCached) {
+          if (endpoint === '/api/v1/requests') {
+            return { items: mobileCached, isOffline: true, cached: true, errorType: errType, configuredHost: host };
+          }
+          return { ...mobileCached, isOffline: true, cached: true, errorType: errType, configuredHost: host };
         }
       }
-      toast.error('Network Error: Unable to reach server. Please check your connection.');
-      throw networkError;
-    }
 
-    // Handle 401 Unauthorized
+      const wrappedErr = new Error(
+        `Connection error (${getConnectionErrorLabel(errType)}) reaching ${host}`
+      );
+      wrappedErr.errorType = errType;
+      wrappedErr.configuredHost = host;
+      wrappedErr.cause = networkError;
+      toast.error(`${getConnectionErrorLabel(errType)}: ${host}`);
+      throw wrappedErr;
+    }
+    if (timerId) clearTimeout(timerId);
+
+    // Handle 401 Unauthorized (attempt silent token refresh once before logging out)
     if (response.status === 401) {
+      const canRefresh =
+        !options._retriedAfterRefresh &&
+        !endpoint.startsWith('/auth/login') &&
+        !endpoint.startsWith('/auth/signup') &&
+        !endpoint.startsWith('/auth/refresh');
+
+      if (canRefresh) {
+        const refResult = await this._performSilentRefresh();
+        if (refResult.ok) {
+          return this.request(endpoint, { ...options, _retriedAfterRefresh: true });
+        }
+        if (!refResult.authRejected) {
+          const netErr = new Error(`Connection error (${getConnectionErrorLabel(refResult.errorType || 'server_error')})`);
+          netErr.errorType = refResult.errorType || 'server_error';
+          netErr.configuredHost = getConfiguredHostName();
+          state.setConnectionIssue(netErr.errorType);
+          throw netErr;
+        }
+      }
+
       // Avoid redirect loops if already on auth page
       const currentPath = window.location.hash.slice(1) || window.location.pathname;
       if (!currentPath.startsWith('/login') && !currentPath.startsWith('/signup')) {
@@ -171,18 +406,36 @@ class ApiClient {
       const err = new Error(message);
       err.status = response.status;
       err.data = data;
+      if (response.status >= 500) {
+        err.errorType = classifyConnectionError(null, response.status);
+        err.configuredHost = getConfiguredHostName();
+        state.setConnectionIssue(err.errorType);
+      }
       throw err;
     }
 
-    // Whenever /api/v1/requests successfully returns items, dispatch caching: window.procureDesktop.saveOfflineRequests?.(items)
-    if (endpoint.startsWith('/api/v1/requests') && method === 'GET') {
-      const items = Array.isArray(data) ? data : (data && Array.isArray(data.items) ? data.items : []);
-      if (window.procureDesktop?.saveOfflineRequests) {
-        try {
-          window.procureDesktop.saveOfflineRequests(items);
-        } catch (e) {
-          console.warn('Desktop saveOfflineRequests error in api client:', e);
+    state.clearConnectionIssue();
+
+    // Persist non-secret read-only display caches for offline cold starts
+    if (method === 'GET') {
+      if (endpoint === '/api/v1/requests' || endpoint.startsWith('/api/v1/requests?')) {
+        const items = Array.isArray(data) ? data : (data && Array.isArray(data.items) ? data.items : []);
+        saveOfflineDisplayCache('requests_list', items);
+        if (window.procureDesktop?.saveOfflineRequests) {
+          try {
+            window.procureDesktop.saveOfflineRequests(items);
+          } catch (e) {
+            console.warn('Desktop saveOfflineRequests error in api client:', e);
+          }
         }
+      } else if (/^\/api\/v1\/requests\/[^/?]+$/.test(endpoint) && data && typeof data === 'object') {
+        const reqId = endpoint.split('/').pop();
+        saveOfflineDisplayCache(`req_${reqId}`, data);
+      } else if (endpoint.startsWith('/api/v1/approvals/pending')) {
+        const items = Array.isArray(data)
+          ? data
+          : (data && Array.isArray(data.pending_approvals) ? data.pending_approvals : (data?.items || []));
+        saveOfflineDisplayCache('approvals_pending', items);
       }
     }
 
@@ -239,7 +492,9 @@ export const authApi = {
     const payload = { email, password };
     if (totpCode) payload.totp_code = totpCode;
     if (tenantId) payload.tenant_id = tenantId;
-    const res = await api.post('/auth/login', payload);
+    const res = await api.post('/auth/login', payload, {
+      headers: api._clientHeaders()
+    });
     if (res && res.access_token && window.procureDesktop?.saveAuthTokens) {
       try {
         await window.procureDesktop.saveAuthTokens({
@@ -324,6 +579,33 @@ export const authApi = {
       }
       state.clearSession();
     }
+  },
+
+  async deleteOwnAccount({ password, confirmation }) {
+    const res = await api.post('/auth/account/delete', { password, confirmation });
+    if (window.procureDesktop?.clearAuthTokens) {
+      try {
+        await window.procureDesktop.clearAuthTokens();
+      } catch (e) {
+        console.warn('Desktop clearAuthTokens error in deleteOwnAccount:', e);
+      }
+    }
+    state.clearSession();
+    return res;
+  },
+
+  async requestAccountDeletion(email) {
+    return api.post('/auth/account/delete-request', { email });
+  },
+
+  async confirmAccountDeletion(token, confirmation) {
+    return api.post('/auth/account/delete-confirm', { token, confirmation });
+  },
+
+  async deleteAccountWithCredentials({ email, password, totpCode, confirmation }) {
+    const payload = { email, password, confirmation };
+    if (totpCode) payload.totp_code = totpCode;
+    return api.post('/auth/account/delete-with-credentials', payload);
   }
 };
 
@@ -384,6 +666,9 @@ export const requestsApi = {
   },
   async postIntakeChat(payload) {
     return api.post('/api/v1/requests/intake/chat', payload);
+  },
+  async createRequest(payload) {
+    return api.post('/api/v1/requests', payload);
   },
   async getRequests(params = {}) {
     let query = '';
@@ -501,6 +786,11 @@ export const vendorApi = {
   },
   async getVendor(id) {
     return api.get(`/api/v1/vendors/${id}`).catch(() => null);
+  },
+  async createVendor(payload) {
+    const res = await api.post('/api/v1/vendors', payload);
+    queryCache.invalidate('/api/v1/vendors');
+    return res;
   },
   async getGraph(params = {}) {
     return api.get('/api/v1/vendors/graph').catch(() => null);
@@ -699,6 +989,16 @@ export const notificationsApi = {
     const res = await api.put('/api/v1/notifications/preferences', payload);
     queryCache.invalidate('/api/v1/notifications/preferences');
     return res;
+  },
+  async getDevices() {
+    return api.get('/api/v1/notifications/devices');
+  },
+  async registerDevice(payload) {
+    return api.post('/api/v1/notifications/devices', payload);
+  },
+  async unregisterDevice(token = '') {
+    const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+    return api.delete(`/api/v1/notifications/devices${qs}`);
   }
 };
 
@@ -722,8 +1022,11 @@ export const developerApi = {
   async deleteWebhookEndpoint(endpointId) {
     return api.delete(`/api/v1/webhooks/endpoints/${endpointId}`);
   },
-  async listWebhookDeliveries(limit = 50) {
-    return api.get(`/api/v1/webhooks/deliveries?limit=${limit}`);
+  async listWebhookDeliveries(limit = 50, endpointId = '', eventType = '') {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (endpointId) params.set('endpoint_id', endpointId);
+    if (eventType) params.set('event_type', eventType);
+    return api.get(`/api/v1/webhooks/deliveries?${params.toString()}`);
   },
   async redeliverWebhook(deliveryId) {
     return api.post(`/api/v1/webhooks/deliveries/${deliveryId}/redeliver`);

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -46,10 +47,12 @@ async def get_public_status(
     """Publicly inspect high-level system components and spend budget health."""
     start = time.perf_counter()
 
-    # 1. Dependency checks
-    pg_dep = await check_postgres(settings)
-    s3_dep = await check_minio(settings)
-    tmp_dep = await check_temporal(settings)
+    # 1. Dependency checks (concurrently to avoid sequential multi-second stalls)
+    pg_dep, s3_dep, tmp_dep = await asyncio.gather(
+        check_postgres(settings),
+        check_minio(settings),
+        check_temporal(settings),
+    )
 
     services: dict[str, ComponentStatus] = {
         "api": ComponentStatus(
@@ -119,8 +122,10 @@ async def serve_status_html_page(
     settings: Settings = Depends(get_settings),
 ) -> HTMLResponse:
     """Render human-friendly, CSP-compliant public status dashboard."""
-    pg_dep = await check_postgres(settings)
-    s3_dep = await check_minio(settings)
+    pg_dep, s3_dep = await asyncio.gather(
+        check_postgres(settings),
+        check_minio(settings),
+    )
     spend_tracker = get_llm_spend_tracker(settings)
     spend_info = spend_tracker.get_summary()
 

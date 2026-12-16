@@ -1,0 +1,114 @@
+apply plugin: 'com.android.application'
+
+android {
+    namespace "com.omnea.procura"
+    compileSdk rootProject.ext.compileSdkVersion
+    defaultConfig {
+        applicationId "com.omnea.procura"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode 2
+        versionName "1.0.1"
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        aaptOptions {
+             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
+             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+            ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+    signingConfigs {
+        release {
+            def ksPath = (System.getenv('OMNEA_KEYSTORE_PATH') ?: '').trim()
+            if (ksPath) {
+                storeFile file(ksPath)
+                storePassword(System.getenv('OMNEA_KEYSTORE_PASSWORD') ?: '')
+                keyAlias(System.getenv('OMNEA_KEY_ALIAS') ?: '')
+                keyPassword(System.getenv('OMNEA_KEY_PASSWORD') ?: '')
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (signingConfigs.release.storeFile != null) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+}
+
+repositories {
+    flatDir{
+        dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation platform('com.google.firebase:firebase-bom:35.3.0')
+    implementation 'com.google.firebase:firebase-messaging'
+    implementation project(':capacitor-android')
+    testImplementation "junit:junit:$junitVersion"
+    androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+    androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+    androidTestImplementation "androidx.test.uiautomator:uiautomator:2.3.0"
+    implementation project(':capacitor-cordova-android-plugins')
+}
+
+apply from: 'capacitor.build.gradle'
+
+gradle.taskGraph.whenReady { taskGraph ->
+    def buildTasks = taskGraph.allTasks.findAll { t ->
+        def n = t.name.toLowerCase()
+        t.project.name == 'app' && (
+            n.startsWith('assemble') || n.startsWith('bundle') || n.startsWith('package') ||
+            n.startsWith('install') || n.startsWith('compile') || n.contains('manifest')
+        )
+    }
+    if (!buildTasks.isEmpty()) {
+        def runningRelease = buildTasks.any { t ->
+            t.name.toLowerCase().contains('release')
+        } || (System.getenv('OMNEA_RELEASE_BUILD') ?: '').trim() == '1'
+        def allowDev = (System.getenv('OMNEA_ALLOW_DEV_URL') ?: '').trim() == '1'
+        if (runningRelease && allowDev) {
+            throw new GradleException("RELEASE BUILD FAILED: OMNEA_ALLOW_DEV_URL=1 is forbidden for Android release builds.")
+        }
+
+        def apiUrl = (System.getenv('OMNEA_API_BASE_URL') ?: '').trim()
+        if (!apiUrl) {
+            throw new GradleException("ANDROID BUILD FAILED: OMNEA_API_BASE_URL is required for every Android build and must use https://<domain>.")
+        }
+        URI parsedUri
+        try {
+            parsedUri = new URI(apiUrl)
+        } catch (Exception e) {
+            throw new GradleException("ANDROID BUILD FAILED: OMNEA_API_BASE_URL is not a valid URL ('${apiUrl}'). Expected https://<domain>.")
+        }
+        def scheme = (parsedUri.scheme ?: '').toLowerCase()
+        def host = (parsedUri.host ?: '').toLowerCase()
+        if (scheme != 'https' || !host) {
+            throw new GradleException("ANDROID BUILD FAILED: OMNEA_API_BASE_URL must use https:// (got: '${apiUrl}').")
+        }
+        def devHosts = ['localhost', '127.0.0.1', '10.0.2.2', '0.0.0.0', '::1', '[::1]']
+        if (devHosts.contains(host) || host.endsWith('.localhost')) {
+            if (runningRelease) {
+                throw new GradleException("RELEASE BUILD FAILED: OMNEA_API_BASE_URL cannot point to local dev host '${host}' in release builds.")
+            }
+            if (!allowDev) {
+                throw new GradleException("ANDROID BUILD FAILED: OMNEA_API_BASE_URL points to local dev host '${host}' without OMNEA_ALLOW_DEV_URL=1.")
+            }
+        }
+    }
+}
+
+def servicesJSON = file('google-services.json')
+if (servicesJSON.exists() && servicesJSON.length() > 0) {
+    apply plugin: 'com.google.gms.google-services'
+} else {
+    logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
+}

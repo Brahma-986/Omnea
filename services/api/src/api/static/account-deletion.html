@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>Account &amp; Data Deletion — Omnea</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+  <header class="public-nav">
+    <a href="/" class="public-logo">
+      <div class="sidebar-logo-icon">Ω</div>
+      <span>Omnea</span>
+    </a>
+    <div style="display: flex; align-items: center; gap: var(--space-3);">
+      <a href="/privacy" class="btn btn-secondary btn-sm">Privacy Policy</a>
+      <a href="/#/login" class="btn btn-primary btn-sm">Sign In</a>
+    </div>
+  </header>
+
+  <main style="max-width: 720px; margin: 0 auto; padding: var(--space-6) var(--space-4); display: flex; flex-direction: column; gap: var(--space-4);">
+    <section class="card">
+      <div class="card-body">
+        <h1 style="margin-top: 0; font-size: var(--text-2xl);">Delete Your Omnea Account</h1>
+        <p style="color: var(--text-secondary); line-height: 1.55;">
+          Submitting verified account deletion permanently erases your user profile email, full name, password hash, TOTP secret, active sessions, notification preferences, and registered Android push notification tokens. Immutable tenant procurement audit hash-chain entries retain anonymized references for compliance without storing personal credentials.
+        </p>
+        <div id="deletion-status-banner" style="display: none; padding: var(--space-3); border-radius: var(--radius-md); margin-top: var(--space-3); font-size: var(--text-sm);"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-body">
+        <h2 style="margin-top: 0; font-size: var(--text-lg);">Option 1: Request Deletion Link via Email</h2>
+        <p style="color: var(--text-secondary); font-size: var(--text-sm);">
+          Use this if you uninstalled the app or signed in via SSO. We will send a single-use 2-hour confirmation link to your registered email.
+        </p>
+        <form id="public-delete-email-form" novalidate>
+          <div class="form-group">
+            <label class="form-label form-label-required" for="del-req-email">Account Email</label>
+            <input type="email" id="del-req-email" class="form-input" placeholder="you@company.com" required>
+          </div>
+          <button type="submit" class="btn btn-secondary" id="del-req-email-btn" style="min-height: 44px;">
+            Send Deletion Confirmation Email
+          </button>
+        </form>
+
+        <form id="public-delete-token-form" style="margin-top: var(--space-4); padding-top: var(--space-4); border-top: 1px solid var(--border-subtle);" novalidate>
+          <div class="form-group">
+            <label class="form-label form-label-required" for="del-token-input">Email Confirmation Token</label>
+            <input type="text" id="del-token-input" class="form-input" placeholder="Paste token from email link" required>
+          </div>
+          <div class="form-group">
+            <label class="form-label form-label-required" for="del-token-confirm">Type DELETE to Confirm</label>
+            <input type="text" id="del-token-confirm" class="form-input" placeholder="DELETE" required>
+          </div>
+          <button type="submit" class="btn btn-danger" id="del-token-submit-btn" style="min-height: 44px;">
+            Confirm Permanent Deletion with Token
+          </button>
+        </form>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-body">
+        <h2 style="margin-top: 0; font-size: var(--text-lg);">Option 2: Immediate Deletion with Password</h2>
+        <form id="public-delete-creds-form" novalidate>
+          <div class="form-group">
+            <label class="form-label form-label-required" for="del-cred-email">Account Email</label>
+            <input type="email" id="del-cred-email" class="form-input" placeholder="you@company.com" required>
+          </div>
+          <div class="form-group">
+            <label class="form-label form-label-required" for="del-cred-password">Password</label>
+            <input type="password" id="del-cred-password" class="form-input" placeholder="Current password" required>
+          </div>
+          <div class="form-group" id="del-cred-totp-group" style="display: none;">
+            <label class="form-label" for="del-cred-totp">Two-Factor Authenticator Code (TOTP)</label>
+            <input type="text" id="del-cred-totp" class="form-input" placeholder="6-digit code">
+          </div>
+          <div class="form-group">
+            <label class="form-label form-label-required" for="del-cred-confirm">Type DELETE to Confirm</label>
+            <input type="text" id="del-cred-confirm" class="form-input" placeholder="DELETE" required>
+          </div>
+          <button type="submit" class="btn btn-danger" id="del-cred-submit-btn" style="min-height: 44px;">
+            Permanently Delete Account Now
+          </button>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/static/js/account_deletion_page.js"></script>
+</body>
+</html>

@@ -134,23 +134,45 @@ def test_serverless_nullpool_detection(monkeypatch) -> None:
     asyncio.run(dispose_async_engine())
 
 
-def test_cors_vercel_wildcard(monkeypatch) -> None:
-    """Verify CORS middleware allows *.vercel.app preview and production domains."""
-    app = _get_vercel_app()
+def test_cors_vercel_strict_origins_and_trusted_hosts(monkeypatch) -> None:
+    """Verify strict CORS and TrustedHostMiddleware allow deployed/app origins and block arbitrary origins."""
+    monkeypatch.setenv("VERCEL_URL", "omnea-preview-abc123.vercel.app")
+    assert _get_vercel_app() is not None
+    from api.main import create_app
+
+    app = create_app()
     client = TestClient(app)
-    # Pre-flight OPTIONS request from a Vercel preview domain
-    response = client.options(
+
+    # Configured VERCEL_URL, deployed production URL, and Capacitor origins must succeed
+    for origin in (
+        "https://omnea-preview-abc123.vercel.app",
+        "https://omnea-h1r29x46v-brahma-bathijas-projects.vercel.app",
+        "https://localhost",
+        "capacitor://localhost",
+    ):
+        response = client.options(
+            "/api/v1/status",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert response.status_code == 200
+        assert response.headers.get("access-control-allow-origin") == origin
+
+    # Arbitrary unconfigured *.vercel.app origins must NOT receive CORS allow-origin
+    blocked = client.options(
         "/api/v1/status",
         headers={
-            "Origin": "https://omnea-preview-abc123.vercel.app",
+            "Origin": "https://untrusted-third-party.vercel.app",
             "Access-Control-Request-Method": "GET",
         },
     )
-    assert response.status_code == 200
-    assert (
-        response.headers.get("access-control-allow-origin")
-        == "https://omnea-preview-abc123.vercel.app"
-    )
+    assert blocked.headers.get("access-control-allow-origin") is None
+
+    # Arbitrary Host headers must be rejected by TrustedHostMiddleware
+    bad_host = client.get("/health", headers={"Host": "evil.example"})
+    assert bad_host.status_code == 400
 
 
 def test_read_only_filesystem_temp_fallback(monkeypatch) -> None:

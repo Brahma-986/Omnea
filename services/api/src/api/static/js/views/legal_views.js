@@ -24,7 +24,17 @@ import { openDetailDrawer } from '../layout.js';
 let liveContractsCache = [];
 
 export async function renderLegalView(container, subRoute = '') {
+  const renderSeq = (container._legalRenderSeq || 0) + 1;
+  container._legalRenderSeq = renderSeq;
+
   let activeFilter = 'All';
+  if (subRoute === '/terms') {
+    activeFilter = 'Auto-Renew';
+  } else if (subRoute === '/queue') {
+    activeFilter = 'Active';
+  } else if (subRoute === '/contracts') {
+    activeFilter = 'All';
+  }
 
   container.innerHTML = `
     <div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: var(--space-4);">
@@ -69,7 +79,14 @@ export async function renderLegalView(container, subRoute = '') {
     <div id="contracts-table-container"></div>
   `;
 
-  const tableContainer = document.getElementById('contracts-table-container');
+  const tableContainer = container.querySelector('#contracts-table-container');
+  const searchInput = container.querySelector('#contract-search-input');
+  const filterButtons = container.querySelectorAll('.filter-pill-btn');
+  const exportBtn = container.querySelector('#btn-export-contracts');
+
+  if (tableContainer) {
+    tableContainer.innerHTML = `<div class="skeleton" style="height: 220px; border-radius: var(--radius-md);"></div>`;
+  }
 
   // Fetch live contracts from authoritative backend API
   let contracts = [];
@@ -81,6 +98,11 @@ export async function renderLegalView(container, subRoute = '') {
   } catch (err) {
     contracts = [];
   }
+
+  if (!container.isConnected || container._legalRenderSeq !== renderSeq || !tableContainer?.isConnected) {
+    return;
+  }
+
   liveContractsCache = contracts;
 
   // Initialize Data Table
@@ -189,11 +211,8 @@ export async function renderLegalView(container, subRoute = '') {
   });
 
   // Filter & Search Logic
-  const filterButtons = container.querySelectorAll('.filter-pill-btn');
-  const searchInput = container.querySelector('#contract-search-input');
-
   const applyContractFilters = () => {
-    const q = (searchInput.value || '').toLowerCase().trim();
+    const q = (searchInput?.value || '').toLowerCase().trim();
 
     const filtered = liveContractsCache.filter(c => {
       const matchSearch = !q ||
@@ -227,10 +246,11 @@ export async function renderLegalView(container, subRoute = '') {
     });
   });
 
-  searchInput.addEventListener('input', applyContractFilters);
+  if (searchInput) {
+    searchInput.addEventListener('input', applyContractFilters);
+  }
   _attachContractActionHandlers(tableContainer);
 
-  const exportBtn = document.getElementById('btn-export-contracts');
   if (exportBtn) {
     exportBtn.addEventListener('click', () => {
       table.exportCsv();

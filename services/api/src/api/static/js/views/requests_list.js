@@ -7,7 +7,7 @@
  */
 
 import { state, escapeHtml } from '../state.js';
-import { requestsApi } from '../api.js';
+import { requestsApi, loadOfflineDisplayCache, renderConnectionErrorCard } from '../api.js';
 import { DataTable } from '../components/table.js';
 import { toast } from '../components/toast.js';
 
@@ -74,15 +74,24 @@ export async function renderRequestsList(container) {
 
     // Pre-flight check: is browser explicitly offline?
     const networkOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
-    if (networkOffline && window.procureDesktop?.getOfflineRequests) {
-      try {
-        const cached = await window.procureDesktop.getOfflineRequests();
-        if (cached) {
-          items = Array.isArray(cached) ? cached : (cached.items || []);
+    if (networkOffline) {
+      if (window.procureDesktop?.getOfflineRequests) {
+        try {
+          const cached = await window.procureDesktop.getOfflineRequests();
+          if (cached) {
+            items = Array.isArray(cached) ? cached : (cached.items || []);
+            isOffline = true;
+          }
+        } catch (cacheErr) {
+          console.warn('Failed to get offline requests from desktop cache:', cacheErr);
+        }
+      }
+      if (!isOffline) {
+        const mobileCached = loadOfflineDisplayCache('requests_list');
+        if (mobileCached) {
+          items = Array.isArray(mobileCached) ? mobileCached : (mobileCached.items || []);
           isOffline = true;
         }
-      } catch (cacheErr) {
-        console.warn('Failed to get offline requests from desktop cache:', cacheErr);
       }
     }
 
@@ -171,20 +180,16 @@ export async function renderRequestsList(container) {
         }
 
         if (!isOffline) {
+          const mobileCached = loadOfflineDisplayCache('requests_list');
+          if (mobileCached) {
+            items = Array.isArray(mobileCached) ? mobileCached : (mobileCached.items || []);
+            isOffline = true;
+          }
+        }
+
+        if (!isOffline) {
           console.error('Failed to load requests:', err);
-          tableWrapper.innerHTML = `
-            <div class="empty-state">
-              <svg class="empty-state-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <circle cx="12" cy="12" r="10"></circle>
-                <line x1="12" y1="8" x2="12" y2="12"></line>
-                <line x1="12" y1="16" x2="12.01" y2="16"></line>
-              </svg>
-              <h3 class="empty-state-title">Unable to load requests</h3>
-              <p class="empty-state-desc">${escapeHtml(err.message || 'Please check your connection.')}</p>
-              <button type="button" class="btn btn-primary" id="retry-btn">Retry</button>
-            </div>
-          `;
-          tableWrapper.querySelector('#retry-btn')?.addEventListener('click', () => loadData(true));
+          renderConnectionErrorCard(tableWrapper, err, () => loadData(true));
           return;
         }
       }
@@ -336,6 +341,7 @@ export async function renderRequestsList(container) {
   activeSseUnsubscribe = state.subscribeToTenantStream((event) => {
     // Re-fetch on any request creation, status transition, or approval update
     if (
+      event.event === 'connectivity_restored' ||
       event.event === 'request.created' ||
       event.event === 'request_created' ||
       event.event === 'request.updated' ||

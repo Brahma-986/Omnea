@@ -33,12 +33,15 @@ let liveActivePolicyCache = null;
 let livePolicyHistoryCache = [];
 
 export async function renderFinanceView(container, subRoute = '') {
+  const renderSeq = (container._financeRenderSeq || 0) + 1;
+  container._financeRenderSeq = renderSeq;
+
   let initialTab = 'budgets';
   if (subRoute === '/spend' || subRoute === '/caps') {
     initialTab = 'spend';
   } else if (subRoute === '/policies' || subRoute === '/agent') {
     initialTab = 'policies';
-  } else if (subRoute === '/erp' || subRoute === '/reconciliation') {
+  } else if (subRoute === '/erp' || subRoute === '/reconciliation' || subRoute === '/orders') {
     initialTab = 'erp';
   }
 
@@ -67,8 +70,9 @@ export async function renderFinanceView(container, subRoute = '') {
     <div id="finance-tab-content"></div>
   `;
 
-  const tabsContainer = document.getElementById('finance-tabs-container');
-  const contentContainer = document.getElementById('finance-tab-content');
+  const tabsContainer = container.querySelector('#finance-tabs-container');
+  const contentContainer = container.querySelector('#finance-tab-content');
+  if (!tabsContainer || !contentContainer) return;
 
   createTabs({
     container: tabsContainer,
@@ -86,7 +90,7 @@ export async function renderFinanceView(container, subRoute = '') {
 
   await renderFinanceTab(initialTab, contentContainer);
 
-  const addBudgetBtn = document.getElementById('btn-add-budget');
+  const addBudgetBtn = container.querySelector('#btn-add-budget');
   if (addBudgetBtn) {
     addBudgetBtn.addEventListener('click', () => {
       _openAddUpdateBudgetModal(contentContainer);
@@ -95,22 +99,27 @@ export async function renderFinanceView(container, subRoute = '') {
 }
 
 async function renderFinanceTab(tabId, container) {
-  container.innerHTML = '';
+  if (!container || !container.isConnected) return;
+  const tabSeq = (container._tabSeq || 0) + 1;
+  container._tabSeq = tabSeq;
+  const isCurrent = () => container.isConnected && container._tabSeq === tabSeq;
+  container.innerHTML = `<div class="skeleton" style="height: 220px; border-radius: var(--radius-md);"></div>`;
+
   switch (tabId) {
     case 'budgets':
-      await _renderBudgetsTab(container);
+      await _renderBudgetsTab(container, isCurrent);
       break;
     case 'spend':
-      await _renderSpendDashboardTab(container);
+      await _renderSpendDashboardTab(container, isCurrent);
       break;
     case 'policies':
-      await _renderApprovalPoliciesTab(container);
+      await _renderApprovalPoliciesTab(container, isCurrent);
       break;
     case 'erp':
-      await _renderErpReconciliationTab(container);
+      await _renderErpReconciliationTab(container, isCurrent);
       break;
     default:
-      await _renderBudgetsTab(container);
+      await _renderBudgetsTab(container, isCurrent);
       break;
   }
 }
@@ -118,7 +127,7 @@ async function renderFinanceTab(tabId, container) {
 /**
  * 1. Budgets Tab
  */
-async function _renderBudgetsTab(container) {
+async function _renderBudgetsTab(container, isCurrent = () => container.isConnected) {
   const wrapper = document.createElement('div');
   wrapper.className = 'finance-budgets-view';
 
@@ -130,6 +139,7 @@ async function _renderBudgetsTab(container) {
   } catch (err) {
     budgets = [];
   }
+  if (!isCurrent()) return;
   liveBudgetsCache = budgets;
 
   // Period Selector Toolbar
@@ -159,6 +169,7 @@ async function _renderBudgetsTab(container) {
 
   wrapper.appendChild(toolbar);
   wrapper.appendChild(tableContainer);
+  container.innerHTML = '';
   container.appendChild(wrapper);
 
   const table = new DataTable({
@@ -242,7 +253,7 @@ async function _renderBudgetsTab(container) {
 /**
  * 2. Spend Dashboard Tab
  */
-async function _renderSpendDashboardTab(container) {
+async function _renderSpendDashboardTab(container, isCurrent = () => container.isConnected) {
   const wrapper = document.createElement('div');
   wrapper.className = 'finance-spend-view';
 
@@ -253,6 +264,7 @@ async function _renderSpendDashboardTab(container) {
   } catch (err) {
     // empty fallback
   }
+  if (!isCurrent()) return;
   liveSpendMetricsCache = spendData;
 
   const spendByCurrency = spendData.spend_by_currency || {};
@@ -304,13 +316,14 @@ async function _renderSpendDashboardTab(container) {
     </div>
   `;
 
+  container.innerHTML = '';
   container.appendChild(wrapper);
 }
 
 /**
  * 3. Approval Policies & Policy-Drafting Agent Tab
  */
-async function _renderApprovalPoliciesTab(container) {
+async function _renderApprovalPoliciesTab(container, isCurrent = () => container.isConnected) {
   const wrapper = document.createElement('div');
   wrapper.className = 'finance-policies-view';
 
@@ -323,6 +336,7 @@ async function _renderApprovalPoliciesTab(container) {
   } catch (err) {
     // Empty
   }
+  if (!isCurrent()) return;
   liveActivePolicyCache = activePolicy;
   livePolicyHistoryCache = policyHistory;
 
@@ -439,6 +453,7 @@ async function _renderApprovalPoliciesTab(container) {
     </div>
   `;
 
+  container.innerHTML = '';
   container.appendChild(wrapper);
 
   // Wire Draft Button
@@ -631,7 +646,7 @@ function _openAddUpdateBudgetModal(mainContainer) {
 /**
  * 4. ERP Ledger & Reconciliation Tab (Stage 6)
  */
-async function _renderErpReconciliationTab(container) {
+async function _renderErpReconciliationTab(container, isCurrent = () => container.isConnected) {
   const wrapper = document.createElement('div');
   wrapper.className = 'finance-erp-view';
 
@@ -656,6 +671,7 @@ async function _renderErpReconciliationTab(container) {
   } catch (err) {
     console.error('Error loading ERP and reconciliation status:', err);
   }
+  if (!isCurrent()) return;
 
   const connStatus = erpStatus ? erpStatus.connection_status : 'not_connected';
   const cbState = erpStatus ? erpStatus.circuit_breaker_state : 'CLOSED';
@@ -755,6 +771,7 @@ async function _renderErpReconciliationTab(container) {
     </div>
   `;
 
+  container.innerHTML = '';
   container.appendChild(wrapper);
 
   // Bind Run Reconciliation button

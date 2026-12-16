@@ -5,11 +5,13 @@
  * real-time notification dropdown, command palette trigger, and theme sync.
  */
 
-import { state, escapeHtml } from './state.js';
+import { state, escapeHtml, getConfiguredHostName } from './state.js';
 import { router } from './router.js';
 import { commandPalette } from './components/command_palette.js';
 import { toast } from './components/toast.js';
-import { authApi } from './api.js';
+import { modal } from './components/modal.js';
+import { authApi, notificationsApi, getConnectionErrorLabel } from './api.js';
+import { nativeBridge } from './native_bridge.js';
 
 // Role-specific sidebar navigation configurations
 const ROLE_SIDEBAR_NAV = {
@@ -79,6 +81,51 @@ const ROLE_SIDEBAR_NAV = {
   ]
 };
 
+// Role-specific mobile bottom navigation bars (concise primary destinations per role)
+const ROLE_BOTTOM_NAV = {
+  requester: [
+    { path: '/app', label: 'Home', icon: 'activity' },
+    { path: '/app/requests', label: 'Requests', icon: 'list' },
+    { path: '/app/requests/new', label: 'New', icon: 'plus-circle' },
+    { path: '/app/vendors', label: 'Vendors', icon: 'grid' }
+  ],
+  approver: [
+    { path: '/app', label: 'Home', icon: 'activity' },
+    { path: '/app/approvals', label: 'Inbox', icon: 'check-square' },
+    { path: '/app/approvals/inspector', label: 'Inspect', icon: 'cpu' },
+    { path: '/app/vendors', label: 'Vendors', icon: 'grid' }
+  ],
+  finance_admin: [
+    { path: '/app', label: 'Home', icon: 'activity' },
+    { path: '/app/finance', label: 'Finance', icon: 'dollar-sign' },
+    { path: '/app/finance/budgets', label: 'Budgets', icon: 'sliders' },
+    { path: '/app/vendors', label: 'Vendors', icon: 'grid' }
+  ],
+  security_reviewer: [
+    { path: '/app', label: 'Home', icon: 'activity' },
+    { path: '/app/security', label: 'Security', icon: 'shield' },
+    { path: '/app/security/tprm', label: 'TPRM', icon: 'alert-triangle' },
+    { path: '/app/vendors', label: 'Vendors', icon: 'grid' }
+  ],
+  legal_reviewer: [
+    { path: '/app', label: 'Home', icon: 'activity' },
+    { path: '/app/legal', label: 'Legal', icon: 'file' },
+    { path: '/app/legal/queue', label: 'Queue', icon: 'inbox' },
+    { path: '/app/vendors', label: 'Vendors', icon: 'grid' }
+  ],
+  cfo: [
+    { path: '/app', label: 'Home', icon: 'activity' },
+    { path: '/app/finance', label: 'Finance', icon: 'dollar-sign' },
+    { path: '/app/vendors', label: 'Vendors', icon: 'grid' }
+  ],
+  tenant_admin: [
+    { path: '/app', label: 'Home', icon: 'activity' },
+    { path: '/app/requests', label: 'Requests', icon: 'list' },
+    { path: '/app/approvals', label: 'Approvals', icon: 'check-square' },
+    { path: '/app/admin/org', label: 'Admin', icon: 'settings' }
+  ]
+};
+
 // SVG icon dictionary
 function getNavIconSvg(name) {
   switch (name) {
@@ -113,12 +160,179 @@ class AppController {
     this.currentMode = null; // 'public' | 'app'
     this._init();
     this._setupDesktopBridge();
+    this._setupMobileBridge();
   }
 
   _init() {
     router.init((cleanPath, params) => {
       this._handleRouteChange(cleanPath, params);
     });
+  }
+
+  _setupMobileBridge() {
+    if (!nativeBridge.isPushSupported()) return;
+
+    const pushCallbacks = {
+      onToken: async (token, platform) => {
+        await notificationsApi.registerDevice({ platform, token });
+      },
+      onNotificationReceived: (notif) => {
+        toast.info(notif.body ? `${notif.title}: ${notif.body}` : notif.title);
+        state.addNotification({
+          id: `push-${Date.now()}`,
+          title: notif.title,
+          message: notif.body || '',
+          time: 'Just now',
+          is_read: false,
+          link: notif.link || '/app'
+        });
+      },
+      onNotificationAction: (safePath) => {
+        if (safePath) {
+          console.info('OMNEA_PUSH_DEEP_LINK_OPENED', safePath);
+          router.navigate(safePath);
+        }
+      }
+    };
+
+    nativeBridge.bindPushListeners(pushCallbacks);
+
+    const tryAutoRegisterPush = async (promptUser = false) => {
+      if (!state.isAuthenticated()) return;
+      const permState = await nativeBridge.getPushPermissionState();
+      if (permState !== 'granted' && !promptUser) return;
+      await nativeBridge.initPushNotifications({
+        promptUser,
+        ...pushCallbacks
+      });
+    };
+
+    tryAutoRegisterPush(true);
+    state.subscribe('token', (tok) => {
+      if (tok) {
+        tryAutoRegisterPush(true);
+      }
+    });
+  }
+
+  async _openDeviceSecurityModal() {
+    const bioAvail = await nativeBridge.isBiometricAvailable();
+    const bioEnabled = nativeBridge.isBiometricEnabled();
+    const pushSupported = nativeBridge.isPushSupported();
+    let pushState = pushSupported ? await nativeBridge.getPushPermissionState() : 'unavailable';
+    let deviceCount = 0;
+
+    try {
+      const devices = await notificationsApi.getDevices();
+      deviceCount = Array.isArray(devices) ? devices.length : 0;
+    } catch {
+      deviceCount = 0;
+    }
+
+    const bodyEl = document.createElement('div');
+    bodyEl.style.cssText = 'display: flex; flex-direction: column; gap: var(--space-4);';
+    bodyEl.innerHTML = `
+      <div style="border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: var(--space-3); background: var(--bg-subtle);">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: var(--space-3);">
+          <div>
+            <div style="font-weight: var(--font-semibold); font-size: var(--text-sm);">Biometric Session Unlock</div>
+            <div style="font-size: var(--text-xs); color: var(--text-muted); margin-top: 2px;">
+              Require Face ID / Fingerprint before unlocking Keystore session on cold launch and approving spend.
+            </div>
+          </div>
+          <label style="display: inline-flex; align-items: center; gap: var(--space-2); min-height: 44px; min-width: 44px; cursor: pointer;">
+            <input type="checkbox" id="biometric-unlock-toggle" ${bioEnabled ? 'checked' : ''} ${!bioAvail.available && !nativeBridge.isCapacitorNative() ? 'disabled' : ''}>
+            <span style="font-size: var(--text-xs);">${bioAvail.available ? 'Ready' : 'Native Only'}</span>
+          </label>
+        </div>
+      </div>
+
+      <div style="border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: var(--space-3); background: var(--bg-subtle);">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: var(--space-3); flex-wrap: wrap;">
+          <div>
+            <div style="font-weight: var(--font-semibold); font-size: var(--text-sm);">Mobile Push Notifications</div>
+            <div id="push-permission-status" style="font-size: var(--text-xs); color: var(--text-muted); margin-top: 2px;">
+              Permission: ${escapeHtml(pushState)} · Registered devices: ${deviceCount}
+            </div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="push-optin-btn" ${pushSupported ? '' : 'disabled'} style="min-height: 44px;">
+            Enable Push Alerts
+          </button>
+        </div>
+      </div>
+    `;
+
+    modal.open({
+      title: 'Mobile Security & Alerts',
+      bodyContent: bodyEl,
+      footerButtons: [
+        {
+          text: 'Close',
+          variant: 'primary',
+          onClick: ({ close }) => close()
+        }
+      ],
+      size: 'md'
+    });
+
+    const bioToggle = bodyEl.querySelector('#biometric-unlock-toggle');
+    if (bioToggle) {
+      bioToggle.addEventListener('change', async (e) => {
+        if (e.target.checked) {
+          const check = await nativeBridge.isBiometricAvailable();
+          if (!check.available) {
+            e.target.checked = false;
+            toast.warning('Biometric authentication is not enrolled or available on this device.');
+            return;
+          }
+          const verify = await nativeBridge.verifyBiometricIdentity('Enable biometric unlock for Omnea');
+          if (!verify.ok) {
+            e.target.checked = false;
+            toast.warning(verify.error || 'Biometric confirmation cancelled.');
+            return;
+          }
+          nativeBridge.setBiometricEnabled(true);
+          toast.success('Biometric unlock enabled for this device.');
+        } else {
+          nativeBridge.setBiometricEnabled(false);
+          toast.info('Biometric unlock disabled.');
+        }
+      });
+    }
+
+    const pushBtn = bodyEl.querySelector('#push-optin-btn');
+    const pushStatusEl = bodyEl.querySelector('#push-permission-status');
+    if (pushBtn) {
+      pushBtn.addEventListener('click', async () => {
+        const res = await nativeBridge.initPushNotifications({
+          promptUser: true,
+          onToken: async (token, platform) => {
+            await notificationsApi.registerDevice({ platform, token });
+          },
+          onNotificationReceived: (notif) => {
+            toast.info(notif.body ? `${notif.title}: ${notif.body}` : notif.title);
+          },
+          onNotificationAction: (safePath) => {
+            if (safePath) router.navigate(safePath);
+          }
+        });
+        pushState = res.status;
+        try {
+          const devs = await notificationsApi.getDevices();
+          deviceCount = Array.isArray(devs) ? devs.length : deviceCount;
+        } catch {
+          // keep prior count
+        }
+        if (pushStatusEl) {
+          pushStatusEl.textContent = `Permission: ${pushState} · Registered devices: ${deviceCount}`;
+        }
+        if (res.registered) {
+          toast.success('Mobile push alerts enabled.');
+        } else {
+          toast.warning(`Push registration status: ${res.status}`);
+        }
+      });
+    }
   }
 
   _setupDesktopBridge() {
@@ -179,6 +393,8 @@ class AppController {
     }
 
     if (targetMode === 'app') {
+      document.getElementById('user-dropdown-panel')?.classList.remove('is-open');
+      document.getElementById('notif-dropdown-panel')?.classList.remove('is-open');
       this._updateActiveNav(cleanPath);
       const contentContainer = document.getElementById('app-content-area');
       if (contentContainer) {
@@ -204,8 +420,9 @@ class AppController {
 
     this.root.innerHTML = `
       <div class="app-shell">
+        <div class="sidebar-backdrop" id="sidebar-backdrop" aria-hidden="true"></div>
         <!-- Sidebar Navigation Drawer -->
-        <aside class="app-sidebar" id="app-sidebar">
+        <aside class="app-sidebar" id="app-sidebar" aria-label="Primary sidebar navigation">
           <div class="sidebar-header">
             <a href="#/app" class="sidebar-logo">
               <div class="sidebar-logo-icon">Ω</div>
@@ -231,7 +448,7 @@ class AppController {
           <!-- App Header -->
           <header class="app-header">
             <div class="header-left">
-              <button type="button" class="mobile-toggle" id="mobile-menu-btn" aria-label="Toggle navigation drawer">
+              <button type="button" class="mobile-toggle" id="mobile-menu-btn" aria-label="Toggle navigation drawer" aria-expanded="false" aria-controls="app-sidebar">
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <line x1="3" y1="12" x2="21" y2="12"></line>
                   <line x1="3" y1="6" x2="21" y2="6"></line>
@@ -244,7 +461,7 @@ class AppController {
                   Role: ${escapeHtml(activeRole)}
                 </span>
                 ${userRoles.length > 1 ? `
-                  <select id="role-switcher-select" class="form-select" style="padding: 2px 8px; font-size: 11px; height: 26px;">
+                  <select id="role-switcher-select" class="form-select role-switcher-select" aria-label="Switch active role">
                     ${userRoles.map(r => `<option value="${escapeHtml(r)}" ${r === activeRole ? 'selected' : ''}>Switch to ${escapeHtml(r)}</option>`).join('')}
                   </select>
                 ` : ''}
@@ -316,6 +533,9 @@ class AppController {
                     ${window.procureDesktop ? `
                       <li><button type="button" class="user-menu-item" id="menu-desktop-settings-btn">Server Settings</button></li>
                     ` : ''}
+                    <li><button type="button" class="user-menu-item" id="menu-device-security-btn">Mobile Security &amp; Alerts</button></li>
+                    <li><button type="button" class="user-menu-item" id="menu-account-deletion-btn">Account &amp; Data Deletion</button></li>
+                    <li><button type="button" class="user-menu-item" id="menu-privacy-btn">Privacy Policy</button></li>
                     <li><button type="button" class="user-menu-item" id="menu-docs-btn">API Documentation</button></li>
                     <li><button type="button" class="user-menu-item logout-item" id="menu-logout-btn">Sign Out</button></li>
                   </ul>
@@ -324,69 +544,130 @@ class AppController {
             </div>
           </header>
 
+          <!-- Global Offline / Read-Only Mode Banner -->
+          <div id="global-offline-banner" class="global-offline-banner" style="display: none;" role="status" aria-live="polite"></div>
+
           <!-- Dynamic Workspace Content Area -->
           <main class="app-content" id="app-content-area" role="main"></main>
         </div>
+        <!-- Mobile Role-Based Bottom Navigation -->
+        <nav class="mobile-bottom-nav" id="mobile-bottom-nav" aria-label="Mobile role navigation"></nav>
       </div>
     `;
 
     this._renderSidebarNavigation();
     this._attachHeaderListeners();
     this._syncNotificationBadge();
+    this._syncOfflineBanner();
+    state.subscribe('connectionStatus', () => this._syncOfflineBanner());
+  }
+
+  _syncOfflineBanner() {
+    const banner = document.getElementById('global-offline-banner');
+    if (!banner) return;
+    const conn = state.getConnectionStatus();
+    if (!conn.offline) {
+      banner.style.display = 'none';
+      banner.innerHTML = '';
+      return;
+    }
+    const label = getConnectionErrorLabel(conn.errorType || 'offline');
+    const host = conn.host || getConfiguredHostName();
+    banner.style.display = 'flex';
+    banner.innerHTML = `
+      <span>Read-only offline mode (${escapeHtml(label)} · host: <strong>${escapeHtml(host)}</strong>). Mutating actions are disabled until connection returns.</span>
+      <button type="button" class="btn btn-secondary btn-sm" id="global-offline-retry-btn" style="min-height: 36px;">Retry</button>
+    `;
+    banner.querySelector('#global-offline-retry-btn')?.addEventListener('click', () => {
+      state.probeBackendConnectivity();
+    });
   }
 
   _renderSidebarNavigation() {
     const navContainer = document.getElementById('sidebar-nav-container');
-    if (!navContainer) return;
-    navContainer.innerHTML = '';
-
     const role = state.getActiveRole();
-    const sections = ROLE_SIDEBAR_NAV[role] || ROLE_SIDEBAR_NAV.requester;
+    if (navContainer) {
+      navContainer.innerHTML = '';
+      const sections = ROLE_SIDEBAR_NAV[role] || ROLE_SIDEBAR_NAV.requester;
 
-    sections.forEach(sec => {
-      const secEl = document.createElement('div');
-      secEl.innerHTML = `<div class="nav-section-title">${escapeHtml(sec.title)}</div>`;
+      sections.forEach(sec => {
+        const secEl = document.createElement('div');
+        secEl.innerHTML = `<div class="nav-section-title">${escapeHtml(sec.title)}</div>`;
 
-      const ul = document.createElement('ul');
-      ul.className = 'nav-list';
+        const ul = document.createElement('ul');
+        ul.className = 'nav-list';
 
-      sec.items.forEach(item => {
-        const li = document.createElement('li');
-        li.innerHTML = `
-          <a href="#${item.path}" class="nav-link" data-path="${item.path}">
-            ${getNavIconSvg(item.icon)}
-            <span>${escapeHtml(item.label)}</span>
-          </a>
-        `;
-        ul.appendChild(li);
+        sec.items.forEach(item => {
+          const li = document.createElement('li');
+          li.innerHTML = `
+            <a href="#${item.path}" class="nav-link" data-path="${item.path}">
+              ${getNavIconSvg(item.icon)}
+              <span>${escapeHtml(item.label)}</span>
+            </a>
+          `;
+          ul.appendChild(li);
+        });
+
+        secEl.appendChild(ul);
+        navContainer.appendChild(secEl);
       });
+    }
 
-      secEl.appendChild(ul);
-      navContainer.appendChild(secEl);
-    });
+    const bottomNav = document.getElementById('mobile-bottom-nav');
+    if (bottomNav) {
+      const bottomItems = ROLE_BOTTOM_NAV[role] || ROLE_BOTTOM_NAV.requester;
+      bottomNav.innerHTML = bottomItems.map(item => `
+        <a href="#${item.path}" class="mobile-bottom-nav-item" data-path="${item.path}">
+          ${getNavIconSvg(item.icon)}
+          <span>${escapeHtml(item.label)}</span>
+        </a>
+      `).join('');
+    }
+  }
+
+  _closeMobileDrawer() {
+    const sidebar = document.getElementById('app-sidebar');
+    const backdrop = document.getElementById('sidebar-backdrop');
+    const mobileBtn = document.getElementById('mobile-menu-btn');
+    if (sidebar) sidebar.classList.remove('mobile-open');
+    if (backdrop) backdrop.classList.remove('is-open');
+    if (mobileBtn) mobileBtn.setAttribute('aria-expanded', 'false');
   }
 
   _updateActiveNav(currentPath) {
-    const links = document.querySelectorAll('.nav-link');
+    const links = document.querySelectorAll('.nav-link, .mobile-bottom-nav-item');
     links.forEach(link => {
       const linkPath = link.getAttribute('data-path');
-      if (linkPath && (currentPath === linkPath || (linkPath !== '/app' && currentPath.startsWith(linkPath)))) {
+      const isExactApp = linkPath === '/app' && currentPath === '/app';
+      const isNested = linkPath && linkPath !== '/app' && (currentPath === linkPath || currentPath.startsWith(`${linkPath}/`));
+      if (isExactApp || isNested) {
         link.classList.add('is-active');
       } else {
         link.classList.remove('is-active');
       }
     });
+    this._closeMobileDrawer();
   }
 
   _attachHeaderListeners() {
     // Mobile Drawer Toggle
     const mobileBtn = document.getElementById('mobile-menu-btn');
     const sidebar = document.getElementById('app-sidebar');
+    const backdrop = document.getElementById('sidebar-backdrop');
     if (mobileBtn && sidebar) {
-      mobileBtn.addEventListener('click', () => {
-        sidebar.classList.toggle('mobile-open');
+      mobileBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const isOpen = sidebar.classList.toggle('mobile-open');
+        if (backdrop) backdrop.classList.toggle('is-open', isOpen);
+        mobileBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
       });
     }
+    if (backdrop) {
+      backdrop.addEventListener('click', () => this._closeMobileDrawer());
+    }
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') this._closeMobileDrawer();
+    });
 
     // Role Switcher
     const roleSelect = document.getElementById('role-switcher-select');
@@ -418,6 +699,7 @@ class AppController {
     if (notifBtn && notifPanel) {
       notifBtn.addEventListener('click', (e) => {
         e.stopPropagation();
+        document.getElementById('user-dropdown-panel')?.classList.remove('is-open');
         notifPanel.classList.toggle('is-open');
         this._renderNotificationList();
       });
@@ -448,20 +730,46 @@ class AppController {
     // User Profile Dropdown
     const userBtn = document.getElementById('user-menu-btn');
     const userPanel = document.getElementById('user-dropdown-panel');
+    const deviceSecBtn = document.getElementById('menu-device-security-btn');
+    const acctDelBtn = document.getElementById('menu-account-deletion-btn');
+    const privacyBtn = document.getElementById('menu-privacy-btn');
     const logoutBtn = document.getElementById('menu-logout-btn');
     const docsBtn = document.getElementById('menu-docs-btn');
 
     if (userBtn && userPanel) {
       userBtn.addEventListener('click', (e) => {
         e.stopPropagation();
+        document.getElementById('notif-dropdown-panel')?.classList.remove('is-open');
         userPanel.classList.toggle('is-open');
       });
+
+      if (deviceSecBtn) {
+        deviceSecBtn.addEventListener('click', () => {
+          userPanel.classList.remove('is-open');
+          this._openDeviceSecurityModal();
+        });
+      }
+
+      if (acctDelBtn) {
+        acctDelBtn.addEventListener('click', () => {
+          userPanel.classList.remove('is-open');
+          router.navigate('/app/account-deletion');
+        });
+      }
+
+      if (privacyBtn) {
+        privacyBtn.addEventListener('click', () => {
+          userPanel.classList.remove('is-open');
+          router.navigate('/app/privacy');
+        });
+      }
 
       docsBtn.addEventListener('click', () => {
         window.open('/docs', '_blank');
       });
 
       logoutBtn.addEventListener('click', async () => {
+        await nativeBridge.unregisterPushNotifications((tok) => notificationsApi.unregisterDevice(tok));
         if (window.procureDesktop?.clearAuthTokens) {
           try {
             await window.procureDesktop.clearAuthTokens();
@@ -542,43 +850,70 @@ class AppController {
   }
 }
 
+function syncNativeSystemInsets() {
+  try {
+    const bridge = window.OmneaInsets;
+    if (!bridge || typeof bridge.getInsets !== 'function') {
+      return;
+    }
+    const raw = bridge.getInsets();
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    const rootStyle = document.documentElement.style;
+    rootStyle.setProperty('--native-inset-top', `${Math.max(0, Number(parsed?.top) || 0)}px`);
+    rootStyle.setProperty('--native-inset-bottom', `${Math.max(0, Number(parsed?.bottom) || 0)}px`);
+    rootStyle.setProperty('--native-inset-left', `${Math.max(0, Number(parsed?.left) || 0)}px`);
+    rootStyle.setProperty('--native-inset-right', `${Math.max(0, Number(parsed?.right) || 0)}px`);
+    const theme = document.documentElement.getAttribute('data-theme');
+    bridge.setLightSystemBars?.(theme !== 'dark');
+  } catch {
+    // Ignore optional Android WebView inset bridge failures
+  }
+}
+
 // Instantiate application on DOM ready or immediately if already loaded
 async function initApp() {
   if (!window.__omnea) {
-    // Detect if running inside desktop container
-    if (window.procureDesktop) {
-      // Listen for deep-link events: window.procureDesktop.onDeepLink?.((data) => { if (data?.id) window.location.hash = `#/app/requests/${data.id}`; });
-      window.procureDesktop.onDeepLink?.((data) => {
+    syncNativeSystemInsets();
+    window.addEventListener('resize', syncNativeSystemInsets);
+    window.addEventListener('orientationchange', syncNativeSystemInsets);
+    setTimeout(syncNativeSystemInsets, 100);
+    setTimeout(syncNativeSystemInsets, 450);
+    // Detect if running inside desktop container deep-links
+    if (window.procureDesktop?.onDeepLink) {
+      window.procureDesktop.onDeepLink((data) => {
         if (data?.id) {
           window.location.hash = `#/app/requests/${data.id}`;
         }
       });
+    }
 
-      // Handle token lifecycle: On app startup, if not authenticated in browser session, check getAuthTokens
-      if (!state.isAuthenticated()) {
+    // Hydrate session from native secure storage (Desktop/Capacitor) or httpOnly cookie refresh
+    if (!state.isAuthenticated()) {
+      if (window.procureDesktop?.getAuthTokens) {
         try {
-          const tokens = await window.procureDesktop.getAuthTokens?.();
-          if (tokens && (tokens.accessToken || tokens.token)) {
-            const accessToken = tokens.accessToken || tokens.token;
-            const tenantId = tokens.tenantId || tokens.tenant_id || 'default';
-            const email = tokens.email || 'user@omnea.ai';
-            const user = tokens.user || {
-              userId: tokens.userId || tokens.user_id || email,
-              email: email,
-              fullName: tokens.fullName || tokens.name || email
-            };
-            const roles = tokens.roles && tokens.roles.length > 0 ? tokens.roles : ['requester'];
-            const csrfToken = tokens.csrfToken || tokens.csrf_token || '';
-            state.setSession(accessToken, csrfToken, user, tenantId, roles, tokens.refreshToken);
+          const desktopTokens = await window.procureDesktop.getAuthTokens();
+          const norm = state.normalizeNativeTokens(desktopTokens);
+          if (norm) {
+            state.setSession(
+              norm.accessToken,
+              norm.csrfToken,
+              norm.user,
+              norm.tenantId,
+              norm.roles,
+              norm.refreshToken
+            );
           }
         } catch (err) {
           console.warn('Desktop auto-restore token error on startup:', err);
         }
       }
+      if (!state.isAuthenticated()) {
+        await state.hydrateSession();
+      }
     }
 
     const app = new AppController();
-    window.__omnea = { app, state, router, toast, commandPalette, authApi };
+    window.__omnea = { app, state, router, toast, commandPalette, authApi, notificationsApi };
   }
 }
 
